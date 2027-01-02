@@ -354,6 +354,11 @@ payloads = iter(table.file_io().read_ranges(ranges))
 images = [None if ref is None else bytes(next(payloads)) for ref in refs]
 ```
 
+Both Arrow locations and tuples passed to `read_ranges()` use physical paths.
+Pass the descriptor's `file` value unchanged, including any percent escapes.
+If you start with a catalog display URI, use `io.get_file_status(uri).path`
+to obtain the physical path first.
+
 ### Fetch BLOBs by descriptor
 
 Both methods accept an optional positive `parallelism` to limit concurrent
@@ -922,6 +927,26 @@ uses it. Set `fs.oss.impl=legacy` to select OpenDAL's built-in OSS service.
 
 `catalog.table_from_resolved_schema(identifier, location, schema_json, branch=None)`
 restores a captured schema. Filesystem catalogs reuse their FileIO directly.
+For relative warehouses, `get_table_path()` keeps the configured spelling.
+Passing that path back to the same catalog or its unpickled copy uses the
+warehouse resolved on the driver, even after a working directory change.
+Other relative paths resolve against the current working directory.
+When upgrading a cluster that pickles relative warehouses, update workers
+before drivers so they can restore the driver's resolved warehouse.
+
+For an absolute `file:` warehouse URI, the catalog escapes characters such as
+`%` and `#` in database and table names. Pass `table.location()` directly to
+`Table.from_path()` or `Table.from_resolved_schema()`. For ordinary file
+operations, use `catalog.file_io()` with `catalog.get_table_path()` or
+`table.file_io()` with `table.location()`, including custom table locations.
+Keep partition and file names literal. For example, append `/pt=a%2Fb` to
+access the directory named `pt=a%2Fb`. Absolute local paths without a URI
+scheme are already physical and keep all percent escapes.
+If a URI can also name a literal file below the warehouse, use the FileIO
+of the catalog that produced it. For example, in `file:wh/%2e/d.db/t/payload`,
+`%2e` is a literal directory for a warehouse configured as `file:wh` and
+part of the warehouse prefix for one configured as `file:wh/%2e`.
+
 REST and Hive catalogs load the source table, verify its location and resolve
 the requested branch before applying the schema.
 

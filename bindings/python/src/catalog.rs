@@ -23,6 +23,7 @@ mod metadata;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 
 use datafusion::catalog::CatalogProvider;
@@ -38,14 +39,15 @@ use paimon_datafusion::runtime::runtime;
 use paimon_datafusion::PaimonCatalogProvider;
 use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyCapsule;
+use pyo3::types::{PyCapsule, PyTuple};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::catalog_version::{PyGetTagResponse, PyInstant, PyTableSnapshot};
-use crate::context::complete_storage_options;
+use crate::context::{complete_rest_storage_options, complete_storage_options};
 use crate::error::{to_catalog_py_err, to_py_err};
+use crate::file_io::{local_path, same_relative_path};
 use crate::read::PyTableQueryAuthResult;
-use crate::table::{file_uri_path, PyTable};
+use crate::table::{file_uri_path, resolve_table_path, PyTable};
 use function::*;
 use management::*;
 use metadata::*;
@@ -131,6 +133,29 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
         .map_err(|_| PyOverflowError::new_err("max_results exceeds the unsigned 32-bit range"))
 }
 
+// The parent is already a URI, but catalog identifiers are literal path components.
+fn append_path(parent: &str, child: &str) -> String {
+    if parent.starts_with("file:") {
+        const ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'/')
+            .remove(b'-')
+            .remove(b'.')
+            .remove(b'_')
+            .remove(b'~');
+        // Keep the empty authority in file:/// when joining at the filesystem root.
+        let parent = match parent.trim_end_matches('/') {
+            "file:" if parent.starts_with("file://") => "file://",
+            path => path,
+        };
+        format!(
+            "{parent}/{}",
+            percent_encoding::utf8_percent_encode(child, ESCAPES)
+        )
+    } else {
+        format!("{}/{child}", parent.trim_end_matches('/'))
+    }
+}
+
 impl PaimonCatalog {
     pub(crate) fn fast_forward_table(
         &self,
@@ -138,10 +163,8 @@ impl PaimonCatalog {
         identifier: &Identifier,
         branch_name: &str,
     ) -> PyResult<()> {
-        if self.options.contains_key("scan.fallback-branch") {
-            return Err(PyValueError::new_err(
-                "Unsupported CoreOption scan.fallback-branch",
-            ));
+        if self.as_rest().is_none() {
+            self.validate_fallback_branch()?;
         }
         py.detach(|| runtime().block_on(self.catalog.fast_forward(identifier, branch_name)))
             .map_err(to_catalog_py_err)
@@ -167,6 +190,56 @@ impl PaimonCatalog {
 
     pub(crate) fn as_filesystem(&self) -> Option<&FileSystemCatalog> {
         self.catalog.as_any()?.downcast_ref::<FileSystemCatalog>()
+    }
+
+    fn warehouse(&self) -> PyResult<&str> {
+        self.options
+            .get("warehouse")
+            .map(String::as_str)
+            .ok_or_else(|| PyValueError::new_err("Missing catalog warehouse"))
+    }
+
+    // Keep the spelling used by get_table_path separate from the driver's absolute root.
+    fn relative_warehouse(&self) -> Option<(&str, &str)> {
+        let root = self.options.get("warehouse")?;
+        let warehouse = self.as_filesystem()?.warehouse();
+        (!root.starts_with("file:/") && root != warehouse).then_some((root, warehouse))
+    }
+
+    pub(crate) fn display_location(&self, location: &str) -> Option<String> {
+        let root = self.options.get("warehouse")?;
+        if !root.starts_with("file:/") || self.as_hive().is_some() {
+            return None;
+        }
+        let warehouse = file_uri_path(root.clone()).ok()?;
+        let suffix = Path::new(local_path(location))
+            .strip_prefix(local_path(&warehouse))
+            .ok()?;
+        if suffix.as_os_str().is_empty() {
+            return Some(root.to_owned());
+        }
+        Some(append_path(root, suffix.to_str()?))
+    }
+
+    fn validate_fallback_branch(&self) -> PyResult<()> {
+        if self
+            .options
+            .get("scan.fallback-branch")
+            .is_some_and(|value| !value.is_empty() || self.as_filesystem().is_none())
+        {
+            return Err(PyValueError::new_err(
+                "Unsupported CoreOption scan.fallback-branch",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn hive_for_scan(&self) -> PyResult<Option<&HiveCatalog>> {
+        let hive = self.as_hive();
+        if hive.is_some() {
+            validate_hive_scan(&self.options)?;
+        }
+        Ok(hive)
     }
 
     pub(crate) fn as_hive(&self) -> Option<&HiveCatalog> {
@@ -197,17 +270,6 @@ impl PaimonCatalog {
             return true;
         }
         self.as_filesystem().is_some()
-    }
-
-    pub(crate) fn display_location(&self, location: &str) -> Option<String> {
-        // Restore the original absolute file URI without decoding the table suffix.
-        let root = self.options.get("warehouse")?;
-        if !root.starts_with("file:/") || !root.contains('%') || self.as_hive().is_some() {
-            return None;
-        }
-        let decoded = file_uri_path(root.clone()).ok()?;
-        let suffix = location.strip_prefix(decoded.trim_end_matches('/'))?;
-        Some(format!("{}{suffix}", root.trim_end_matches('/')))
     }
 
     fn rest_catalog(&self) -> PyResult<&RESTCatalog> {
@@ -329,11 +391,32 @@ impl PaimonCatalog {
 
     // Pickle memoizes this loader across tables. Workers open one client from the
     // merged options, without another config request or inherited runtime handles.
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Properties,))> {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let catalog = slf.get();
+        let py = slf.py();
+        let options = catalog.options.clone();
+        if let Some((_, warehouse)) = catalog.relative_warehouse() {
+            return Ok((
+                slf.get_type().getattr("_restore_filesystem")?.unbind(),
+                (options, warehouse).into_pyobject(py)?.unbind(),
+            ));
+        }
         Ok((
             slf.get_type().getattr("_from_options")?.unbind(),
-            (slf.get().options.clone(),),
+            (options,).into_pyobject(py)?.unbind(),
         ))
+    }
+
+    #[staticmethod]
+    fn _restore_filesystem(
+        py: Python<'_>,
+        options: Properties,
+        warehouse: String,
+    ) -> PyResult<Self> {
+        let mut resolved = options.clone();
+        resolved.insert("warehouse".into(), warehouse);
+        let catalog = py.detach(|| build_paimon_catalog(resolved))?;
+        Ok(Self::from_catalog(catalog, options))
     }
 
     #[staticmethod]
@@ -341,9 +424,8 @@ impl PaimonCatalog {
         if options.get("metastore").map(String::as_str) != Some("rest") {
             return Self::new(py, options);
         }
-        // The driver already merged the server configuration.
         py.detach(|| {
-            let options = Options::from_map(complete_storage_options(options));
+            let options = Options::from_map(complete_rest_storage_options(options));
             let rest = runtime()
                 .block_on(RESTCatalog::new(options, false))
                 .map_err(to_catalog_py_err)?;
@@ -374,15 +456,9 @@ impl PaimonCatalog {
                 return Ok(location.clone());
             }
         }
-        let warehouse = self
-            .options
-            .get("warehouse")
-            .ok_or_else(|| PyValueError::new_err("Missing catalog warehouse"))?;
-        Ok(format!(
-            "{}/{}{}",
-            warehouse.trim_end_matches('/'),
-            name,
-            paimon::catalog::DB_SUFFIX
+        Ok(append_path(
+            self.warehouse()?,
+            &format!("{name}{}", paimon::catalog::DB_SUFFIX),
         ))
     }
 
@@ -395,10 +471,9 @@ impl PaimonCatalog {
                 .map_err(to_py_err)?;
             return Ok(execute(py, hive.get_table(&table))?.location().to_owned());
         }
-        Ok(format!(
-            "{}/{}",
-            self.get_database_path(py, id.database())?,
-            name.table()
+        Ok(append_path(
+            &self.get_database_path(py, id.database())?,
+            name.table(),
         ))
     }
 
@@ -447,16 +522,12 @@ impl PaimonCatalog {
             return PyTable::from_rest(py, slf, metadata, None);
         }
         let catalog = slf.get();
-        let hive = catalog.as_hive().is_some();
-        if hive {
-            validate_hive_scan(&catalog.options)?;
-        } else if catalog.options.contains_key("scan.fallback-branch") {
-            return Err(PyValueError::new_err(
-                "Unsupported CoreOption scan.fallback-branch",
-            ));
+        let hive = catalog.hive_for_scan()?;
+        if hive.is_none() {
+            catalog.validate_fallback_branch()?;
         }
         let table = execute(py, catalog.catalog.get_table(&id))?;
-        if hive {
+        if hive.is_some() {
             validate_hive_scan(table.schema().options())?;
         }
         Ok(PyTable::from_catalog(table, slf))
@@ -465,11 +536,20 @@ impl PaimonCatalog {
     /// Warehouse storage shared by file-backed catalogs.
     fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
         if let Some(fs) = self.as_filesystem() {
-            return Ok(crate::file_io::PyFileIO(fs.file_io().clone()));
+            return Ok(crate::file_io::PyFileIO::for_catalog(
+                fs.file_io(),
+                fs.warehouse(),
+                self.warehouse()?,
+            ));
         }
         #[cfg(feature = "jdbc")]
         if let Some(jdbc) = self.as_jdbc() {
-            return Ok(crate::file_io::PyFileIO(jdbc.file_io().clone()));
+            let warehouse = self.warehouse()?;
+            return Ok(crate::file_io::PyFileIO::for_catalog(
+                jdbc.file_io(),
+                &file_uri_path(warehouse.to_owned())?,
+                warehouse,
+            ));
         }
         Err(PyNotImplementedError::new_err(
             "Expected a filesystem catalog",
@@ -519,13 +599,20 @@ impl PaimonCatalog {
             return Ok(view.unwrap_or(table));
         }
         let (id, branch) = resolved_table_identifier(&identifier.0, branch)?;
-        PyTable::from_catalog_schema(
-            slf,
-            id,
-            file_uri_path(location)?,
-            decode(schema_json)?,
-            branch,
-        )
+        let location = match slf.get().relative_warehouse() {
+            Some((_, root))
+                if same_relative_path(&location, &slf.get().get_table_path(py, identifier)?) =>
+            {
+                format!(
+                    "{root}/{}{}/{}",
+                    id.database(),
+                    paimon::catalog::DB_SUFFIX,
+                    id.object()
+                )
+            }
+            _ => resolve_table_path(location)?,
+        };
+        PyTable::from_catalog_schema(slf, id, location, decode(schema_json)?, branch)
     }
 
     #[pyo3(signature = (max_results=None, page_token=None, database_name_pattern=None))]
@@ -673,9 +760,6 @@ impl PaimonCatalog {
     ) -> PyResult<()> {
         let source = source.into_table()?;
         let target = target.into_table()?;
-        if let Some(fs) = self.as_filesystem() {
-            execute(py, fs.get_database(target.database()))?;
-        }
         execute(
             py,
             self.catalog

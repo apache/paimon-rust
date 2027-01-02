@@ -1179,14 +1179,17 @@ class FileIO:
     def read_ranges(self, ranges: pyarrow.StructArray, *,
                     parallelism: Optional[int] = None) -> pyarrow.BinaryArray:
         """Read (file, offset, length) locations into a contiguous binary array.
-        Use dictionary<int32, string> paths and int64 offsets and lengths.
+        Use dictionary<int32, string> physical paths and int64 offsets and lengths.
+        Pass descriptor paths verbatim, including percent escapes.
         Negative lengths read through EOF.
         """
         ...
     @overload
     def read_ranges(self, ranges: Sequence[Tuple[str, int, int]], *,
                     parallelism: Optional[int] = None,
-                    max_retained_amplification: float = 2.0) -> List[memoryview]: ...
+                    max_retained_amplification: float = 2.0) -> List[memoryview]:
+        """Read physical paths verbatim. Use get_file_status(uri).path for a display URI."""
+        ...
     def open_blob(self, descriptor: bytes) -> BinaryIO: ...
     @overload
     def read_blobs(self, descriptors: Union[pyarrow.Array, Sequence[pyarrow.Array]], *,
@@ -1244,7 +1247,7 @@ class FileStorePathFactory:
 class Table:
     @staticmethod
     def from_path(location: str, *, options: Optional[Dict[str, str]] = None) -> "Table":
-        """Open a filesystem table directly. Options configure storage access."""
+        """Open a local path or URI. File URIs are decoded once. Options configure storage access."""
         ...
     @staticmethod
     def from_resolved_schema(
@@ -1252,9 +1255,10 @@ class Table:
         table: Optional[str] = None, branch: Optional[str] = None,
         options: Optional[Dict[str, str]] = None,
     ) -> "Table":
-        """Preserve a resolved Java-format TableSchema; options configures FileIO.
+        """Preserve a resolved Java-format TableSchema. Options configure FileIO.
 
-        Omit both database and table to infer the literal directory identity.
+        File URIs are decoded once, as in from_path(). Omit both database
+        and table to infer the literal directory identity.
         No catalog lookup or schema time-travel resolution is performed. Snapshot
         selection still uses the supplied schema's options. Use a catalog when
         REST authorization or credential refresh is required.

@@ -18,6 +18,8 @@
 mod blob_column;
 
 use blob_column::BlobColumn;
+use std::borrow::Cow;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -26,6 +28,7 @@ use bytes::Bytes;
 use paimon::io::{FileIO, FileStatus, FileWrite, PresignedBlob};
 use paimon::spec::{BlobDescriptor, BlobViewStruct};
 use paimon_datafusion::runtime::runtime;
+use percent_encoding::{percent_decode, percent_decode_str};
 use pyo3::exceptions::{PyFileExistsError, PyFileNotFoundError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
@@ -38,6 +41,7 @@ use crate::catalog::execute;
 use crate::context::complete_storage_options;
 use crate::error::{to_catalog_py_err, to_py_err};
 use crate::read::blob_descriptors::binary_values;
+use crate::table::file_uri_path;
 
 #[pyclass(name = "FileStatus", module = "pypaimon_rust", frozen)]
 pub(crate) struct PyFileStatus(FileStatus);
@@ -207,9 +211,256 @@ fn read_blob_arrays<'py>(
     Ok(out)
 }
 
+// Strip only the local scheme and authority. Core paths already contain
+// literal names, including percent signs, question marks and hashes.
+pub(crate) fn local_path(path: &str) -> &str {
+    let path = if let Some(rest) = path.strip_prefix("file://") {
+        let (host, local) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return path;
+        }
+        if local.is_empty() {
+            return "/";
+        }
+        local
+    } else if let Some(local) = path.strip_prefix("file:") {
+        local
+    } else {
+        return path;
+    };
+    // file:///C:/... has an extra slash before the Windows drive.
+    #[cfg(windows)]
+    if let Some(drive) = path
+        .strip_prefix('/')
+        .filter(|p| Path::new(p).is_absolute())
+    {
+        return drive;
+    }
+    path
+}
+
+// Skip redundant separators and "." only while matching a prefix. Path::iter
+// would also trim the unconsumed suffix, including a file's trailing slash.
+fn split_component(mut path: &str) -> (&str, &str) {
+    while let Some((part, rest)) = path.split_once(std::path::is_separator) {
+        if !matches!(part, "" | ".") {
+            return (part, rest);
+        }
+        path = rest;
+    }
+    (path, "")
+}
+
+// Use the same URI decoding as catalog and table construction. Bare paths
+// already name physical files, so percent escapes in them stay literal.
+fn local_root(path: &str) -> Option<Cow<'_, str>> {
+    if path.starts_with("file:") && path.contains('%') {
+        return file_uri_path(path.to_owned()).ok().map(Cow::Owned);
+    }
+    Some(Cow::Borrowed(local_path(path)))
+}
+
+// Match FileSystemCatalog's lexical normalization before resolving against a
+// working directory. Leading parents must not cancel each other.
+fn root_path(path: &str) -> Cow<'_, Path> {
+    let path = Path::new(path);
+    let path = path.strip_prefix(".").unwrap_or(path);
+    if path.is_absolute() || !path.components().any(|c| c == Component::ParentDir) {
+        return Cow::Borrowed(path);
+    }
+    let mut root = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir if root.file_name().is_some() => {
+                root.pop();
+            }
+            _ => root.push(part),
+        }
+    }
+    Cow::Owned(root)
+}
+
+// After normpath removes the scheme, both spellings still contain URI escapes.
+// Compare components separately so an escaped separator cannot create a new one.
+fn matches_root(path: &str, root: &Path, escaped: bool) -> bool {
+    let Some(local) = local_root(path) else {
+        return false;
+    };
+    let local = root_path(&local);
+    if escaped {
+        fn component(part: &std::ffi::OsStr) -> Cow<'_, [u8]> {
+            percent_decode(part.as_encoded_bytes()).into()
+        }
+        return local.iter().map(component).eq(root.iter().map(component));
+    }
+    local == root
+}
+
+// Decode only candidate prefixes. Once a root matches, partition and file
+// names in the remaining path must keep their literal percent escapes.
+fn root_suffixes<'a>(
+    path: &'a str,
+    root: &'a Path,
+    escaped: bool,
+) -> impl Iterator<Item = &'a str> {
+    let mut suffix = local_path(path);
+    suffix
+        .split_inclusive(std::path::is_separator)
+        .filter_map(move |part| {
+            suffix = &suffix[part.len()..];
+            let name = part.trim_end_matches(std::path::is_separator);
+            if let Some(last) = root.file_name() {
+                if !escaped && name != last && !name.contains('%') && name != ".." {
+                    return None;
+                }
+            }
+            let prefix = &path[..path.len() - suffix.len()];
+            if !matches_root(prefix, root, escaped)
+                || (!path.starts_with("file:/")
+                    && Path::new(suffix)
+                        .components()
+                        .any(|c| c == Component::ParentDir))
+            {
+                return None;
+            }
+            Some(suffix)
+        })
+}
+
+// A configured URI like wh/tmp/%2e%2e reaches wh before its spelling ends.
+// Only consume those extra components when the bound warehouse declares them.
+fn strip_warehouse_tail<'a>(mut suffix: &'a str, tail: &str) -> Option<&'a str> {
+    for expected in tail
+        .split(std::path::is_separator)
+        .filter(|part| !matches!(*part, "" | "."))
+    {
+        let (part, rest) = split_component(suffix);
+        if !percent_decode_str(part).eq(percent_decode_str(expected)) {
+            return None;
+        }
+        suffix = rest;
+    }
+    Some(suffix)
+}
+
+fn relative_display<'a>(path: &str, display: &'a str) -> Option<(Cow<'a, str>, bool)> {
+    // A URI scheme or authority must never be cancelled by a parent segment.
+    let uri = path.starts_with("file:");
+    if path.starts_with("file:/") || (!uri && url::Url::parse(path).is_ok()) {
+        return None;
+    }
+    if uri == display.starts_with("file:") {
+        return Some((local_root(display)?, false));
+    }
+    // normpath("file:stage/../wh") removes the entire first component.
+    // In that case the remaining display path still contains URI escapes.
+    if display.starts_with("file:") && !root_path(display).to_str()?.starts_with("file:") {
+        return Some((Cow::Borrowed(display), true));
+    }
+    None
+}
+
+pub(crate) fn same_relative_path(path: &str, display: &str) -> bool {
+    relative_display(path, display)
+        .is_some_and(|(root, escaped)| matches_root(path, &root_path(&root), escaped))
+}
+
 /// A clone of the bound FileIO shares its operator, caches and REST provider.
 #[pyclass(name = "FileIO", module = "pypaimon_rust", frozen)]
-pub(crate) struct PyFileIO(pub(crate) FileIO);
+pub(crate) struct PyFileIO {
+    io: FileIO,
+    root: String,
+    // Catalog paths use the configured spelling, which may differ from the physical root.
+    warehouse: Option<String>,
+}
+
+impl PyFileIO {
+    pub(crate) fn for_catalog(io: &FileIO, root: &str, warehouse: &str) -> Self {
+        Self {
+            io: io.clone(),
+            root: local_path(root).to_owned(),
+            warehouse: Some(warehouse.to_owned()),
+        }
+    }
+
+    pub(crate) fn for_table(table: &paimon::table::Table) -> Self {
+        Self {
+            io: paimon::table::internal::data_file_io(table).clone(),
+            root: local_path(table.location()).to_owned(),
+            warehouse: None,
+        }
+    }
+
+    fn resolve_path<'a>(&self, path: &'a str) -> PyResult<Cow<'a, str>> {
+        if !Path::new(&self.root).is_absolute() || Path::new(path).is_absolute() {
+            return Ok(Cow::Borrowed(path));
+        }
+        let warehouse = self.warehouse.as_deref();
+        let absolute = path.starts_with("file:/");
+        let (display, escaped) = if absolute {
+            (Cow::Borrowed(self.root.as_str()), false)
+        } else if let Some(display) = warehouse.and_then(|w| relative_display(path, w)) {
+            display
+        } else {
+            return Ok(Cow::Borrowed(path));
+        };
+
+        let root = root_path(&display);
+        let mut matches = root_suffixes(path, &root, escaped);
+        let Some(first) = matches.next() else {
+            return Ok(Cow::Borrowed(path));
+        };
+        let decode_names = warehouse.is_some_and(|w| absolute || w.starts_with("file:"));
+        let configured = warehouse
+            .filter(|w| w.starts_with("file:") && w.contains('%'))
+            .and_then(|w| root_suffixes(w, &root, false).next())
+            .filter(|tail| !tail.is_empty())
+            .and_then(|tail| strip_warehouse_tail(first, tail));
+        if let Some(suffix) = configured {
+            return self.resolve_suffix(suffix, decode_names).map(Cow::Owned);
+        }
+
+        // The first valid interpretation wins. For example, tmp.db/%2e%2e
+        // cannot name a table, so it can still be part of a warehouse alias.
+        let mut resolved = self.resolve_suffix(first, decode_names);
+        while resolved.is_err() {
+            let Some(suffix) = matches.next() else { break };
+            resolved = self.resolve_suffix(suffix, decode_names);
+        }
+        resolved.map(Cow::Owned)
+    }
+
+    fn resolve_suffix(&self, mut relative: &str, decode_names: bool) -> PyResult<String> {
+        if relative.is_empty() {
+            return Ok(self.root.clone());
+        }
+        let mut local = self.root.trim_end_matches('/').to_owned();
+        let (database, rest) = split_component(relative);
+        if decode_names && database.ends_with(paimon::catalog::DB_SUFFIX) {
+            let (table, suffix) = split_component(rest);
+            relative = suffix;
+            for part in [database, table]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+            {
+                let name = percent_decode_str(part)
+                    .decode_utf8()
+                    .map_err(|_| PyValueError::new_err("Invalid UTF-8 in catalog URI"))?;
+                if matches!(name.as_ref(), "." | "..") || name.contains(['/', '\\']) {
+                    return Err(PyValueError::new_err("Invalid catalog URI component"));
+                }
+                local.push('/');
+                local.push_str(&name);
+            }
+        }
+        // Partition values and file names are physical, even in a display URI.
+        if !relative.is_empty() {
+            local.push('/');
+            local.push_str(relative);
+        }
+        Ok(local)
+    }
+}
 
 pub(crate) fn path_file_io(
     location: &str,
@@ -233,13 +484,17 @@ impl PyFileIO {
         path: &str,
         options: Option<std::collections::HashMap<String, String>>,
     ) -> PyResult<Self> {
-        path_file_io(path, &options.unwrap_or_default()).map(Self)
+        Ok(Self {
+            io: path_file_io(path, &options.unwrap_or_default())?,
+            root: String::new(),
+            warehouse: None,
+        })
     }
 
     /// Open a seekable stream over a serialized BLOB range using this FileIO.
     fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
         PyBlobInputStream::new(
-            self.0.clone(),
+            self.io.clone(),
             BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
         )
     }
@@ -254,7 +509,7 @@ impl PyFileIO {
         descriptor_columns: Option<Vec<usize>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let descriptor_columns = descriptor_columns.unwrap_or_default();
-        let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
+        let mut reader = paimon::table::BlobReader::from_file_io(self.io.clone());
         if let Some(parallelism) = parallelism {
             reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
         }
@@ -296,11 +551,12 @@ impl PyFileIO {
         parallelism: Option<usize>,
     ) -> PyResult<PyBlobBatchReader> {
         let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
-        let io = self.0.clone();
+        let io = self.io.clone();
         py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
     }
 
-    /// Read Arrow locations into a binary array, or tuples into memoryviews.
+    /// Read physical paths verbatim, including percent escapes in BLOB descriptors.
+    /// Arrow locations return a binary array and tuples return memoryviews.
     /// Only memoryviews can retain unselected bytes from a shared buffer.
     #[pyo3(signature = (ranges, *, parallelism=None, max_retained_amplification=None))]
     fn read_ranges<'py>(
@@ -313,7 +569,7 @@ impl PyFileIO {
         use arrow::array::{Array, BinaryBuilder, UInt8Array};
         use arrow::pyarrow::ToPyArrow;
         use pyo3::types::PySlice;
-        let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
+        let mut reader = paimon::table::BlobReader::from_file_io(self.io.clone());
         if let Some(n) = parallelism {
             reader = reader.with_parallelism(n).map_err(to_py_err)?;
         }
@@ -397,7 +653,8 @@ impl PyFileIO {
     }
 
     fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
-        py.detach(|| runtime().block_on(self.0.get_file_or_dir_status(path)))
+        let local = self.resolve_path(path)?;
+        py.detach(|| runtime().block_on(self.io.get_file_or_dir_status(&local)))
             .map(PyFileStatus)
             .map_err(|e| {
                 if e.is_file_not_found() {
@@ -409,8 +666,9 @@ impl PyFileIO {
     }
 
     fn list_status(&self, py: Python<'_>, path: &str) -> PyResult<Vec<PyFileStatus>> {
+        let local = self.resolve_path(path)?;
         let entries = py
-            .detach(|| runtime().block_on(self.0.list_status_verbatim(path)))
+            .detach(|| runtime().block_on(self.io.list_status_verbatim(&local)))
             .map_err(|e| {
                 if e.is_file_not_found() {
                     PyFileNotFoundError::new_err(path.to_owned())
@@ -443,7 +701,7 @@ impl PyFileIO {
         let status = match file_size {
             Some(size) => FileStatus {
                 size,
-                path: path.to_owned(),
+                path: self.resolve_path(path)?.into_owned(),
                 is_dir: false,
                 last_modified: None,
             },
@@ -453,12 +711,15 @@ impl PyFileIO {
             return Err(pyo3::exceptions::PyIsADirectoryError::new_err(status.path));
         }
         Ok(PyBlobInputStream::from_stream(
-            paimon::table::BlobStream::from_file(self.0.clone(), status),
+            paimon::table::BlobStream::from_file(self.io.clone(), status),
         ))
     }
 
     fn new_output_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyOutputStream> {
-        let output = self.0.new_output(path).map_err(to_py_err)?;
+        let output = self
+            .io
+            .new_output(&self.resolve_path(path)?)
+            .map_err(to_py_err)?;
         let writer = execute(py, output.flushable_writer())?;
         Ok(PyOutputStream {
             writer: Mutex::new(Some(writer)),
@@ -467,35 +728,47 @@ impl PyFileIO {
     }
 
     fn mkdirs(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
-        execute(py, self.0.mkdirs(path))?;
+        execute(py, self.io.mkdirs(&self.resolve_path(path)?))?;
         Ok(true)
     }
 
     #[pyo3(signature = (path, recursive=false))]
     fn delete(&self, py: Python<'_>, path: &str, recursive: bool) -> PyResult<bool> {
-        execute(py, self.0.delete_if_exists(path, recursive))
+        execute(
+            py,
+            self.io
+                .delete_if_exists(&self.resolve_path(path)?, recursive),
+        )
     }
 
     fn try_to_write_atomic(&self, py: Python<'_>, path: &str, content: &str) -> PyResult<bool> {
         execute(
             py,
-            self.0
-                .try_to_write_atomic(path, Bytes::copy_from_slice(content.as_bytes())),
+            self.io.try_to_write_atomic(
+                &self.resolve_path(path)?,
+                Bytes::copy_from_slice(content.as_bytes()),
+            ),
         )
     }
 
     fn rename(&self, py: Python<'_>, src: &str, dst: &str) -> PyResult<bool> {
-        execute(py, self.0.rename_if_not_exists(src, dst))
+        execute(
+            py,
+            self.io
+                .rename_if_not_exists(&self.resolve_path(src)?, &self.resolve_path(dst)?),
+        )
     }
 
     #[pyo3(signature = (src, dst, overwrite=false))]
     /// Conditional OSS copies require a bucket that has never enabled versioning.
     fn copy_file(&self, py: Python<'_>, src: &str, dst: &str, overwrite: bool) -> PyResult<()> {
+        let src = self.resolve_path(src)?;
+        let dst = self.resolve_path(dst)?;
         if overwrite {
-            return execute(py, self.0.copy_file(src, dst));
+            return execute(py, self.io.copy_file(&src, &dst));
         }
-        if !execute(py, self.0.copy_file_if_not_exists(src, dst))? {
-            return Err(PyFileExistsError::new_err(dst.to_owned()));
+        if !execute(py, self.io.copy_file_if_not_exists(&src, &dst))? {
+            return Err(PyFileExistsError::new_err(dst.into_owned()));
         }
         Ok(())
     }
@@ -512,7 +785,7 @@ impl PyFileIO {
         let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
         execute(
             py,
-            self.0
+            self.io
                 .create_blob_presigned_url(table_root, &descriptor, validity, endpoint),
         )
     }
@@ -534,7 +807,7 @@ impl PyFileIO {
         let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
         let blob = execute(
             py,
-            self.0.create_temporary_presigned_blob(
+            self.io.create_temporary_presigned_blob(
                 table_root,
                 &descriptor,
                 validity,

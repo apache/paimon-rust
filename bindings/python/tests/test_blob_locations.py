@@ -35,6 +35,23 @@ def _descriptor(uri, offset, length, version=2):
     return prefix + struct.pack('<i', len(raw)) + raw + struct.pack('<qq', offset, length)
 
 
+def test_ranges_preserve_physical_blob_paths(tmp_path):
+    io = PaimonCatalog({'warehouse': tmp_path.as_uri()}).file_io()
+    for name, payload in [('t x', b'111'), ('t%20x', b'222')]:
+        directory = tmp_path / 'd.db' / name
+        directory.mkdir(parents=True)
+        (directory / 'payload').write_bytes(payload)
+
+    uri = tmp_path.as_uri() + '/d.db/t%20x/payload'
+    descriptor = _descriptor(uri, 0, -1)
+    refs = blob_locations(pa.array([descriptor]))
+    ref = refs[0].as_py()
+    assert io.read_blobs([descriptor]) == [b'222']
+    assert io.read_blobs(refs) == [b'222']
+    assert io.read_ranges(refs).to_pylist() == [b'222']
+    assert bytes(io.read_ranges([(ref['file'], ref['offset'], ref['length'])])[0]) == b'222'
+
+
 @pytest.mark.parametrize('kind', [pa.binary(), pa.large_binary()])
 def test_locations(kind):
     uri = 'file:///片段'

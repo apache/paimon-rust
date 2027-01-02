@@ -20,6 +20,7 @@
 import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 import pickle
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -32,6 +33,7 @@ from pypaimon_rust import (
     CatalogError, FunctionChange, FunctionDefinition, Identifier, Instant, Model,
     ModelField, PaimonCatalog, ProviderModelDefinition, SemanticViewDefinition, Table,
 )
+from pypaimon_rust.datafusion import SQLContext
 
 
 SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManifestList="delta",
@@ -403,6 +405,246 @@ def test_filesystem_catalog_decodes_only_the_warehouse_uri(tmp_path, monkeypatch
         assert (expected / "d.db").is_dir()
 
 
+def _create_warehouse_pair(tmp_path, name, tables=("t",)):
+    driver, worker = tmp_path / "driver", tmp_path / "worker"
+    for value, cwd in enumerate((driver, worker), 1):
+        cwd.mkdir()
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", {"warehouse": str(cwd / name)})
+        ctx.sql("CREATE SCHEMA paimon.d")
+        for table in tables:
+            ctx.sql(f'CREATE TABLE paimon.d."{table}" (v INT)')
+            ctx.sql(f'INSERT INTO paimon.d."{table}" VALUES ({value})')
+            (cwd / name / "d.db" / table / "payload").write_text(str(value))
+    return driver, worker
+
+
+@pytest.mark.parametrize("warehouse", [
+    "relative path", "file:relative%20path", "./relative path", "file:./relative%20path",
+])
+def test_relative_warehouse_survives_worker_chdir(tmp_path, monkeypatch, warehouse):
+    driver, worker = _create_warehouse_pair(tmp_path, "relative path")
+    monkeypatch.chdir(driver)
+    catalog = PaimonCatalog({"warehouse": warehouse})
+    table = catalog.get_table("d.t")
+    location = catalog.get_table_path("d.t")
+    assert location == warehouse + "/d.db/t"
+    payload = pickle.dumps(catalog)
+    monkeypatch.chdir(worker)
+    for current in (catalog, pickle.loads(payload), pickle.loads(pickle.dumps(catalog))):
+        assert current.get_table("d.t").location() == table.location()
+        io = current.file_io()
+        with io.new_input_stream(current.get_table_path("d.t") + "/payload") as stream:
+            assert stream.read() == b"1"
+        with io.new_output_stream(location + "/marker") as stream:
+            stream.write(b"driver")
+        marker = driver / "relative path/d.db/t/marker"
+        assert marker.read_bytes() == b"driver"
+        assert not (worker / "relative path/d.db/t/marker").exists()
+        marker.unlink()
+        for other in (warehouse + "2/d.db/t/payload", warehouse + "/../outside"):
+            with pytest.raises(ValueError, match="absolute"):
+                io.exists(other)
+        for path in (location, location.replace("./", "") + "/", location + "//", location + "/.",
+                     location.replace("/d.db/", "//d.db/./")):
+            resolved = current.table_from_resolved_schema("d.t", path, table.schema_json())
+            assert resolved.location() == table.location()
+            read = resolved.new_read_builder()
+            batches = read.new_read().read(read.new_scan().plan().splits())
+            assert [row for batch in batches for row in batch.to_pylist()] == [{"v": 1}]
+        other = current.table_from_resolved_schema("d.t", "external/d.db/t", table.schema_json())
+        assert other.location() == str(worker / "external/d.db/t")
+
+
+@pytest.mark.parametrize("warehouse, table, spelling", [
+    ("stage/../wh", "t", "t"),
+    ("file:stage/../wh", "t", "t"),
+    ("file:stage/../wh", "a+b", "a+b"),
+    ("file:stage/../wh", "a+b", "a%2bb"),
+])
+def test_normalized_relative_warehouse_commits_on_driver(tmp_path, monkeypatch, warehouse, table, spelling):
+    import pyarrow as pa
+
+    def values(table):
+        read = table.new_read_builder()
+        batches = read.new_read().read(read.new_scan().plan().splits())
+        return sorted(v for batch in batches for v in batch.column(0).to_pylist())
+
+    identifier = ("d", table)
+    # A worker may also have a table whose literal name is the escaped spelling.
+    tables = {table, spelling}
+    driver, worker = _create_warehouse_pair(tmp_path, "wh", tables)
+    for cwd in (driver, worker):
+        (cwd / "stage").mkdir()
+        partition = cwd / f"wh/d.db/{table}/pt=a%2Fb"
+        partition.mkdir()
+        (partition / "payload").write_text(cwd.name)
+
+    monkeypatch.chdir(driver)
+    catalog = PaimonCatalog({"warehouse": warehouse})
+    schema = catalog.get_table(identifier).schema_json()
+    payload = pickle.dumps(catalog)
+    monkeypatch.chdir(worker)
+    catalog = pickle.loads(payload)
+    path = catalog.get_table_path(identifier)
+    normalized = os.path.normpath(path.rsplit("/", 1)[0] + "/" + spelling)
+    restored = catalog.table_from_resolved_schema(identifier, normalized, schema)
+    before = values(restored)
+    builder = restored.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        writer.write_arrow(pa.record_batch({"v": pa.array([99], pa.int32())}))
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+
+    def reopen(cwd, name=table):
+        return PaimonCatalog({"warehouse": str(cwd / "wh")}).get_table(("d", name))
+
+    assert (before, values(reopen(driver)), values(reopen(worker))) == ([1], [1, 99], [2])
+    if spelling != table:
+        assert values(reopen(driver, spelling)) == [1]
+        assert values(reopen(worker, spelling)) == [2]
+    io = catalog.file_io()
+    for alias in {path, os.path.normpath(path), normalized, path.replace("stage/../", "")}:
+        assert values(catalog.table_from_resolved_schema(identifier, alias, schema)) == [1, 99]
+        with io.new_input_stream(alias + "/pt=a%2Fb/payload") as stream:
+            assert stream.read() == b"driver"
+        with io.new_output_stream(alias + "/pt=a%2Fb/marker") as stream:
+            stream.write(b"driver")
+        marker = driver / f"wh/d.db/{table}/pt=a%2Fb/marker"
+        assert marker.read_bytes() == b"driver"
+        assert not (worker / f"wh/d.db/{table}/pt=a%2Fb/marker").exists()
+        marker.unlink()
+
+    other = catalog.table_from_resolved_schema(identifier, f"stage/../other/d.db/{table}", schema)
+    assert other.location() == str(worker / f"other/d.db/{table}")
+    with pytest.raises(ValueError, match="absolute"):
+        io.exists(f"other/d.db/{table}/payload")
+
+
+@pytest.mark.parametrize("warehouse", [
+    "./nested//warehouse", "file:./nested//warehouse", "file:stage/../nested/warehouse",
+])
+def test_relative_file_io_preserves_table_names(tmp_path, monkeypatch, warehouse):
+    driver, worker = tmp_path / "driver", tmp_path / "worker"
+    for cwd in (driver, worker):
+        for name in ("t x", "t%20x"):
+            directory = cwd / "nested/warehouse/d.db" / name
+            directory.mkdir(parents=True)
+            (directory / "payload").write_text(f"{cwd.name}/{name}")
+
+    monkeypatch.chdir(driver)
+    payload = pickle.dumps(PaimonCatalog({"warehouse": warehouse}))
+    monkeypatch.chdir(worker)
+    catalog = pickle.loads(payload)
+    io = catalog.file_io()
+    for name in ("t x", "t%20x"):
+        location = catalog.get_table_path(("d", name))
+        normalized = os.path.normpath(location)
+        # Exercise native separators as well as URI-style separators on Windows.
+        for path in {location, normalized, normalized.replace(os.sep, "/").replace("file:./", "file:")}:
+            with io.new_input_stream(path + "/payload") as stream:
+                assert stream.read() == f"driver/{name}".encode()
+            with io.new_output_stream(path + "/marker") as stream:
+                stream.write(name.encode())
+            marker = driver / "nested/warehouse/d.db" / name / "marker"
+            assert list(tmp_path.rglob("marker")) == [marker]
+            assert marker.read_text() == name
+            marker.unlink()
+
+
+def test_relative_warehouse_does_not_capture_remote_uri(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    catalog = PaimonCatalog({"warehouse": "wh"})
+    catalog.create_database("d")
+    schema = dict(fields=[dict(id=0, name="v", type="INT")], primaryKeys=[], partitionKeys=[], options={})
+    catalog.create_table("d.t", json.dumps(schema))
+    uri = "s3://bucket/../../wh/d.db/t"
+    table = catalog.get_table("d.t")
+    restored = catalog.table_from_resolved_schema("d.t", uri, table.schema_json())
+    assert restored.location() == uri
+    target = tmp_path / "wh/d.db/t"
+    (target / "payload").write_bytes(b"local")
+    io = catalog.file_io()
+    with pytest.raises(ValueError, match="non-file URI"):
+        io.new_input_stream(uri + "/payload")
+    with pytest.raises(ValueError, match="non-file URI"):
+        io.new_output_stream(uri + "/marker")
+    assert not (target / "marker").exists()
+
+
+@pytest.mark.parametrize("root, tail", [
+    ("wh", "stage/.."), ("file:wh", "stage/.."),
+    ("file:wh", "tmp/%2e%2e"), ("file:wh", "tmp.db/sub/%2e%2e/%2e%2e"),
+    (None, "tmp/%2e%2e"), (None, "tmp.db/sub/%2e%2e/%2e%2e"),
+])
+def test_file_io_warehouse_file_after_parent_segment(tmp_path, monkeypatch, root, tail):
+    monkeypatch.chdir(tmp_path)
+    alias = root or (tmp_path / "wh").as_uri()
+    warehouse = f"{alias}/{tail}"
+    catalog = PaimonCatalog({"warehouse": warehouse})
+    io = catalog.file_io()
+    for suffix in ("", "/d.db/t/pt=a%2Fb"):
+        target = tmp_path / ("wh" + suffix)
+        target.mkdir(parents=True)
+        (target / "payload").write_bytes(b"payload")
+        path = catalog.get_table_path("d.t") + "/pt=a%2Fb" if suffix else warehouse
+        for prefix in {path, alias + suffix, path.replace("file:wh", "file:./wh"), path.replace("%2e", "%2E")}:
+            with io.new_input_stream(prefix + "/payload") as stream:
+                assert stream.read() == b"payload"
+            with io.new_output_stream(prefix + "/marker") as stream:
+                stream.write(b"marker")
+            assert (target / "marker").read_bytes() == b"marker"
+            (target / "marker").unlink()
+    if root is not None:
+        with pytest.raises(ValueError, match="absolute"):
+            io.exists(warehouse + "/../outside")
+
+
+@pytest.mark.parametrize("warehouse, alias", [
+    ("file:./wh", "file:wh"),
+    ("file:stage/../wh", "file:wh"),
+    ("file:stage/../wh%2Bx", "wh%2bx"),
+    ("file:wh%2Fsub", "file:wh%2fsub"),
+    ("file:wh%2Fsub", "file:wh/sub"),
+    ("file:%77h", "file:wh"),
+    pytest.param(r".\wh\sub", "wh/sub", marks=pytest.mark.skipif(os.name != "nt", reason="Windows paths")),
+])
+def test_relative_warehouse_aliases(tmp_path, monkeypatch, warehouse, alias):
+    schema = json.dumps(dict(fields=[dict(id=0, name="v", type="INT")],
+                             primaryKeys=[], partitionKeys=[], options={}))
+    for side in ("driver", "worker"):
+        cwd = tmp_path / side
+        cwd.mkdir()
+        monkeypatch.chdir(cwd)
+        catalog = PaimonCatalog({"warehouse": warehouse})
+        catalog.create_database("d")
+        catalog.create_table(("d", "a+b"), schema)
+        table = catalog.get_table(("d", "a+b"))
+        with table.file_io().new_output_stream(table.location() + "/payload") as stream:
+            stream.write(side.encode())
+        if side == "driver":
+            payload = pickle.dumps(catalog)
+            document = table.schema_json()
+            location = table.location()
+
+    catalog = pickle.loads(payload)
+    path = alias + ("/d.db/a%2bb" if alias.startswith("file:") else "/d.db/a+b")
+    restored = catalog.table_from_resolved_schema(("d", "a+b"), path, document)
+    assert restored.location() == location
+    for io, root in ((catalog.file_io(), path), (restored.file_io(), restored.location())):
+        with io.new_input_stream(root + "/payload") as stream:
+            assert stream.read() == b"driver"
+        with io.new_output_stream(root + "/marker") as stream:
+            stream.write(b"driver")
+        marker, = tmp_path.rglob("marker")
+        assert marker.is_relative_to(tmp_path / "driver")
+        assert marker.read_bytes() == b"driver"
+        marker.unlink()
+
+
 def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
@@ -426,6 +668,10 @@ def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     assert json.loads(catalog.get_table("d.t").schema_json())["id"] == 1
     restored = catalog.table_from_resolved_schema("d.t", original.location(), original.schema_json())
     assert json.loads(restored.schema_json()) == document
+    assert catalog.rename_table("d.absent", "missing.t", ignore_if_not_exists=True) is None
+    with pytest.raises(CatalogError) as missing:
+        catalog.rename_table("d.absent", "missing.t")
+    assert (missing.value.code, missing.value.resource_type) == (404, "TABLE")
     with pytest.raises(CatalogError) as missing:
         catalog.rename_table("d.t", "missing.t")
     assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
