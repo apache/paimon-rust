@@ -1,0 +1,14 @@
+{
+  "name": "paimon-rust-docs",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": {
+    "build": "node site.js build",
+    "start": "node site.js start",
+    "sync": "node site.js sync:rust",
+    "serve": "node site.js serve"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

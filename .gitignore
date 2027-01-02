@@ -21,6 +21,9 @@
 **/.DS_Store
 **/dist/
 docs/site/
+docs/.paimon/
+docs/build/
+docs/node_modules/
 .qoder
 **/__pycache__/
 **/.pytest_cache/

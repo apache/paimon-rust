@@ -38,26 +38,11 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: docs
-      - uses: actions/checkout@v7
-        with:
-          repository: apache/paimon
-          ref: master
-          path: paimon
-          persist-credentials: false
-          sparse-checkout: docs
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Build the shared site with this checkout
-        working-directory: paimon/docs
+      - name: Build Rust and PyPaimon with the main documentation site
+        working-directory: docs
         env:
-          PAIMON_RUST_DIR: ${{ github.workspace }}
           NODE_OPTIONS: --max-old-space-size=4096
-        run: |
-          # While the site still carries the PyPaimon sources, preview this PR's pages there.
-          if [ -d docs/pypaimon ]; then
-            cp -R "$PAIMON_RUST_DIR/docs/pypaimon/pages/." docs/pypaimon/
-            cp -R "$PAIMON_RUST_DIR/docs/static/img/." static/img/
-          fi
-          yarn install --frozen-lockfile
-          yarn build
+        run: yarn build

@@ -42,11 +42,15 @@ Apache Paimon Rust is an exciting project currently under active development. Wh
 
 ## Documentation
 
-The project documentation is built with [MkDocs](https://www.mkdocs.org/). See [docs/README.md](docs/README.md) for details.
+The [Rust](https://paimon.apache.org/docs/master/rust/) and
+[PyPaimon](https://paimon.apache.org/docs/master/pypaimon/) guides are part of
+the main Paimon site. See [the documentation guide](docs/README.md) for prerequisites
+and local preview options.
 
 ```bash
-pip3 install mkdocs-material
-cd docs && mkdocs serve
+cd docs
+yarn build
+yarn serve
 ```
 
 ## Getting help

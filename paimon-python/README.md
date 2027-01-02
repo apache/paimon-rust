@@ -72,7 +72,7 @@ workflow's Java build there, followed by
 ## Documentation
 
 Edit the [PyPaimon guides](../docs/pypaimon/pages) alongside SDK changes.
-See [the preview instructions](../docs/README.md#pypaimon) to build the shared site locally.
+See [the preview instructions](../docs/README.md#preview-and-build) to build the shared site locally.
 
 - [PyPaimon overview](https://paimon.apache.org/docs/master/pypaimon/)
 - [Installation](https://paimon.apache.org/docs/master/pypaimon/installation/) and [quick start](https://paimon.apache.org/docs/master/pypaimon/quick-start/)
