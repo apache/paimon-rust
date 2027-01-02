@@ -733,6 +733,7 @@ def test_function_metadata_round_trip(transport):
     server.body = body
     stored = catalog.get_function(name)
     assert stored == function
+    assert native.Function(name, input_params=iter([field])).input_params == stored.input_params
     assert stored.input_params[0].data_type() == field["type"]
     assert stored.input_params[0].description == "items"
     assert native.DataField(1, "a", "INT", default_value="5").default_value == "5"

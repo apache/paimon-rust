@@ -1595,6 +1595,24 @@ def test_schema_views_keep_options_local_and_outlive_the_table(branch_tables):
     assert second.to_arrow_schema().names == first.field_names
 
 
+def test_schema_fields_outlive_their_view_and_pickle_by_value(branch_tables):
+    import pickle
+    from pypaimon_rust import DataField, Function, Identifier
+    from pypaimon_rust.data import to_arrow_schema
+
+    table = branch_tables[0].copy({})
+    fields = table.schema().fields
+    expected = table.schema().to_arrow_schema()
+    assert fields == table.schema().fields
+    del table
+    restored = pickle.loads(pickle.dumps(fields))
+    assert all(isinstance(field, DataField) for field in fields)
+    assert set(restored) == set(fields)
+    assert Function(Identifier("db", "f"), input_params=fields).input_params == fields
+    assert to_arrow_schema(fields).equals(expected, check_metadata=True)
+    assert to_arrow_schema(restored).equals(expected, check_metadata=True)
+
+
 def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())

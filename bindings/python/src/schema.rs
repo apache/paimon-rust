@@ -29,6 +29,7 @@ use crate::table::TableSource;
 
 // A schema can outlive the handle it came from. Share its immutable Rust
 // owner while keeping the mutable Python options local to each view.
+#[derive(Clone)]
 pub(crate) enum SchemaSource {
     Table(TableSource),
     Stored(Arc<TableSchema>),
@@ -77,7 +78,7 @@ impl PyTableSchema {
     fn resolved(&self, py: Python<'_>) -> PyResult<TableSchema> {
         match self.options.get(py) {
             Some(options) => Ok(self.inner.copy_with_replaced_options(options.extract(py)?)),
-            None => Ok(self.inner.clone()),
+            None => Ok(TableSchema::clone(&self.inner)),
         }
     }
 }
@@ -181,11 +182,8 @@ impl PyTableSchema {
 
     #[getter]
     fn fields(&self) -> Vec<PyDataField> {
-        self.inner
-            .fields()
-            .iter()
-            .cloned()
-            .map(PyDataField::new)
+        (0..self.inner.fields().len())
+            .map(|index| PyDataField(FieldSource::Schema(self.inner.clone(), index)))
             .collect()
     }
 
@@ -221,7 +219,7 @@ pub(crate) fn fields_from_python(fields: &Bound<'_, PyAny>) -> PyResult<Vec<Data
         .map(|item| {
             let item = item?;
             if let Ok(field) = item.cast::<PyDataField>() {
-                return Ok(field.borrow().inner.clone());
+                return Ok(field.borrow().as_ref().clone());
             }
             let value = if item.is_instance_of::<PyDict>() {
                 item
@@ -275,15 +273,49 @@ pub(crate) fn read_fields(value: &Bound<'_, PyAny>) -> PyResult<Vec<DataField>> 
     runtime_fields(&fields_from_python(value)?).map_err(crate::error::to_py_err)
 }
 
-#[pyclass(name = "DataField", module = "pypaimon_rust", from_py_object, eq)]
-#[derive(Clone, PartialEq)]
-pub struct PyDataField {
-    pub(crate) inner: DataField,
+// Keep the immutable schema alive without cloning each column's type tree.
+// Standalone fields (including unpickled fields) own only their own value.
+#[derive(Clone)]
+enum FieldSource {
+    Schema(SchemaSource, usize),
+    Owned(Arc<DataField>),
 }
+
+#[pyclass(
+    name = "DataField",
+    module = "pypaimon_rust",
+    from_py_object,
+    frozen,
+    eq,
+    hash
+)]
+#[derive(Clone)]
+pub struct PyDataField(FieldSource);
 
 impl PyDataField {
     pub fn new(inner: DataField) -> Self {
-        Self { inner }
+        Self(FieldSource::Owned(Arc::new(inner)))
+    }
+}
+
+impl AsRef<DataField> for PyDataField {
+    fn as_ref(&self) -> &DataField {
+        match &self.0 {
+            FieldSource::Schema(schema, index) => &schema.fields()[*index],
+            FieldSource::Owned(field) => field,
+        }
+    }
+}
+
+impl PartialEq for PyDataField {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl std::hash::Hash for PyDataField {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state)
     }
 }
 
@@ -292,7 +324,7 @@ impl PyDataField {
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (String,))> {
         Ok((
             slf.get_type().getattr("_restore")?.unbind(),
-            (crate::catalog::encode(&slf.borrow().inner)?,),
+            (crate::catalog::encode(slf.borrow().as_ref())?,),
         ))
     }
 
@@ -319,52 +351,71 @@ impl PyDataField {
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(pythonize::pythonize(py, &self.inner)?)
+        Ok(pythonize::pythonize(py, self.as_ref())?)
     }
 
     /// Structured schema type, including nested field IDs and nullability.
     fn data_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        Ok(pythonize::pythonize(py, self.inner.data_type())?)
+        Ok(pythonize::pythonize(py, self.as_ref().data_type())?)
     }
 
     #[getter]
     fn default_value(&self) -> Option<&str> {
-        self.inner.default_value()
+        self.as_ref().default_value()
     }
 
     #[getter]
     fn id(&self) -> i32 {
-        self.inner.id()
+        self.as_ref().id()
     }
 
     #[getter]
-    fn name(&self) -> String {
-        self.inner.name().to_string()
+    fn name(&self) -> &str {
+        self.as_ref().name()
     }
 
     fn field_type(&self) -> String {
         // Java `DataField.type().asSQLString()`, which is what
         // `Display for DataType` renders.
-        self.inner.data_type().to_string()
+        self.as_ref().data_type().to_string()
     }
 
     fn is_nullable(&self) -> bool {
-        self.inner.data_type().is_nullable()
+        self.as_ref().data_type().is_nullable()
     }
 
     #[getter]
     fn description(&self) -> Option<String> {
-        self.inner.description().map(str::to_string)
+        self.as_ref().description().map(str::to_string)
     }
 
     fn generation_expression(&self) -> Option<String> {
-        self.inner.generation_expression().map(str::to_string)
+        self.as_ref().generation_expression().map(str::to_string)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_fields_share_the_original_storage() {
+        let schema = PyTableSchema::new(
+            serde_json::from_str(include_str!(
+                "../../../crates/paimon/tests/fixtures/generated_column_schema.json"
+            ))
+            .unwrap(),
+        );
+        let fields = schema.fields();
+        for (index, field) in fields.iter().enumerate() {
+            assert!(std::ptr::eq(field.as_ref(), &schema.inner.fields()[index]));
+        }
+        drop(schema);
+        assert_eq!(
+            fields[1].as_ref().generation_expression(),
+            Some("YEAR(event_time)")
+        );
+    }
 
     #[test]
     fn generated_column_metadata_is_exposed() -> PyResult<()> {

@@ -78,6 +78,7 @@ class TemporalWindows:
     def aggregate(self, values: pyarrow.Array, operation: str) -> pyarrow.Array: ...
 
 class DataField:
+    """Immutable field. Schema fields share their Rust owner and pickle independently."""
     def to_dict(self) -> Dict[str, Any]: ...
     def __init__(self, id: int, name: str, data_type: Union[str, Dict[str, Any]],
                  description: Optional[str] = None, default_value: Optional[str] = None) -> None: ...
@@ -2250,8 +2251,9 @@ class _FileDefinition(FunctionDefinition):
     function_name: str
 
 class Function:
-    def __init__(self, identifier: Identifier, input_params: Optional[List[DataField]] = None,
-                 return_params: Optional[List[DataField]] = None, deterministic: bool = False,
+    """Parameters can be SDK fields, Paimon field dictionaries or objects with to_dict()."""
+    def __init__(self, identifier: Identifier, input_params: Optional[Iterable[object]] = None,
+                 return_params: Optional[Iterable[object]] = None, deterministic: bool = False,
                  definitions: Optional[Mapping[str, FunctionDefinition]] = None,
                  comment: Optional[str] = None, options: Optional[_Properties] = None) -> None: ...
     identifier: Identifier
