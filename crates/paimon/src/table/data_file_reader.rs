@@ -396,23 +396,26 @@ impl DataFileReader {
                     };
 
                     let range_base = if ranges_use_row_ids {
-                        file_meta.first_row_id.ok_or_else(|| crate::Error::DataInvalid {
+                        file_meta.first_row_id
+                    } else {
+                        Some(split_file_offset)
+                    };
+                    let split_ranges = match range_base {
+                        Some(base) => split.row_ranges().map(|ranges| {
+                            to_local_row_ranges(ranges, base, file_meta.row_count)
+                        }),
+                        // Updates can preserve non-contiguous IDs in the file.
+                        // Only a positional range needs a contiguous ID base.
+                        None if split.row_ranges().is_none()
+                            && has_stored_row_ids(&file_meta, &core_options) => None,
+                        None => Err(crate::Error::DataInvalid {
                             message: format!(
                                 "Row-tracked file '{}' is missing first_row_id",
                                 file_meta.file_name
                             ),
                             source: None,
-                        })?
-                    } else {
-                        split_file_offset
+                        })?,
                     };
-                    let split_ranges = split.row_ranges().map(|ranges| {
-                        to_local_row_ranges(
-                            ranges,
-                            range_base,
-                            file_meta.row_count,
-                        )
-                    });
                     split_file_offset += file_meta.row_count;
                     let mut has_bitmap_selection = false;
                     let selected_ranges = match file_index_result {
@@ -626,14 +629,21 @@ impl DataFileReader {
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
         let predicates = self.predicates.clone();
-        let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
+        let options = crate::spec::CoreOptions::new(&self.table_options);
+        let row_tracking_enabled = options.row_tracking_enabled();
+        let stored_row_ids = has_stored_row_ids(&file_meta, &options);
+        let mut file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
+        if stored_row_ids {
+            // Resolve write_cols against the physical update schema, including
+            // the tracking columns absent from the logical table schema.
+            file_fields.push(crate::spec::row_id_data_field());
+            file_fields.push(crate::spec::sequence_number_data_field());
+        }
         let data_schema_fields =
             self.physical_data_fields(&file_meta, &file_fields, data_schema_fields.as_deref())?;
         let projects_row_id = read_type
             .iter()
             .any(|field| field.name() == ROW_ID_FIELD_NAME);
-        let row_tracking_enabled =
-            crate::spec::CoreOptions::new(&self.table_options).row_tracking_enabled();
         let mut refs = Vec::new();
         for predicate in &predicates {
             crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut refs);
@@ -896,7 +906,7 @@ impl DataFileReader {
                 // Build output columns using index mapping (field-ID-based) or by name.
                 let mut columns: Vec<Arc<dyn arrow_array::Array>> = Vec::with_capacity(target_schema.fields().len());
                 for (i, target_field) in target_schema.fields().iter().enumerate() {
-                    if target_field.name() == ROW_ID_FIELD_NAME {
+                    if target_field.name() == ROW_ID_FIELD_NAME && !stored_row_ids {
                         columns.push(Arc::new(row_id_column_for_batch(
                             num_rows,
                             &mut row_id_cursor,
@@ -1321,6 +1331,16 @@ fn project_file_batch(
         message: format!("Failed to build schema-evolved RecordBatch: {e}"),
         source: Some(Box::new(e)),
     })
+}
+
+fn has_stored_row_ids(file: &DataFileMeta, options: &crate::spec::CoreOptions<'_>) -> bool {
+    file.first_row_id.is_none()
+        && options.row_tracking_enabled()
+        && !options.data_evolution_enabled()
+        && file
+            .write_cols
+            .as_ref()
+            .is_some_and(|cols| cols.iter().any(|name| name == ROW_ID_FIELD_NAME))
 }
 
 fn row_tracking_sequence_column(
@@ -1817,6 +1837,78 @@ mod row_tests {
             write_cols: None,
             column_max_sequence_numbers: None,
         }
+    }
+
+    #[tokio::test]
+    async fn read_stored_row_ids_after_update() -> crate::Result<()> {
+        let value = field(0, "value", DataType::Int(IntType::new()));
+        let row_id = crate::spec::row_id_data_field();
+        let sequence = crate::spec::sequence_number_data_field();
+        let physical = [
+            value.clone(),
+            row_id.clone(),
+            sequence
+                .clone()
+                .with_data_type(DataType::BigInt(BigIntType::new())),
+        ];
+        let schema = build_target_arrow_schema(&physical)?;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![20, 30])),
+                Arc::new(Int64Array::from(vec![42, 7])),
+                Arc::new(Int64Array::from(vec![None, Some(5)])),
+            ],
+        )
+        .unwrap();
+        let io = FileIOBuilder::new("memory").build()?;
+        let path = "memory:/stored_row_ids";
+        let output = io.new_output(&format!("{path}/updates.orc"))?;
+        let mut writer = create_format_writer(&output, schema, "zstd", 1, None, None, None).await?;
+        writer.write(&batch).await?;
+        let mut file = data_file("updates.orc", writer.close().await?.file_size as i64, 2, 1);
+        file.write_cols = Some(physical.iter().map(|f| f.name().to_owned()).collect());
+        file.max_sequence_number = 9;
+        let split = DataSplitBuilder::new()
+            .with_snapshot(1)
+            .with_partition(BinaryRow::new(0))
+            .with_bucket(0)
+            .with_bucket_path(path.to_owned())
+            .with_total_buckets(1)
+            .with_data_files(vec![file])
+            .build()?;
+        let reader = |projection| {
+            DataFileReader::new(
+                io.clone(),
+                SchemaManager::new(io.clone(), path.to_owned()),
+                1,
+                vec![value.clone()],
+                |fields| Ok(fields.to_vec()),
+                projection,
+                vec![],
+            )
+            .with_table_options(HashMap::from([(
+                "row-tracking.enabled".into(),
+                "true".into(),
+            )]))
+        };
+
+        let data: Vec<_> = reader(vec![value.clone()])
+            .read(std::slice::from_ref(&split))?
+            .try_collect()
+            .await?;
+        assert_eq!(data[0].num_columns(), 1);
+        assert_eq!(data[0].column(0), batch.column(0));
+        let metadata: Vec<_> = reader(vec![row_id, sequence])
+            .read(&[split])?
+            .try_collect()
+            .await?;
+        assert_eq!(metadata[0].column(0), batch.column(1));
+        assert_eq!(
+            metadata[0].column(1).as_ref(),
+            &Int64Array::from(vec![9, 5])
+        );
+        Ok(())
     }
 
     #[test]
