@@ -49,9 +49,19 @@ pub(super) async fn read_snapshot_entries(
     snapshot: &Snapshot,
     partition_filter: Option<&PartitionFilter>,
 ) -> crate::Result<Vec<ManifestEntry>> {
+    let manifests = manager.read_data_manifests(snapshot).await?;
+    read_manifest_entries(manager, &manifests, partition_filter).await
+}
+
+/// The active entries of these data manifests.
+pub(super) async fn read_manifest_entries(
+    manager: &SnapshotManager,
+    manifests: &[ManifestFileMeta],
+    partition_filter: Option<&PartitionFilter>,
+) -> crate::Result<Vec<ManifestEntry>> {
     let file_io = manager.file_io();
     let mut entries = Vec::new();
-    for manifest in manager.read_data_manifests(snapshot).await? {
+    for manifest in manifests {
         for entry in Manifest::read_with_size(
             file_io,
             &manager.manifest_path(manifest.file_name()),

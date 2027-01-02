@@ -118,6 +118,49 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
 
     /// Materialize the current accumulator as a 1-row Arrow array.
     fn result(&self) -> crate::Result<ArrayRef>;
+
+    /// Start a merge that begins with a retraction from the accumulator
+    /// before any input, or from NULL when `nullable`. Called after `reset`.
+    /// Returns false when the aggregator has no such accumulator.
+    fn start_empty(&mut self, _nullable: bool) -> bool {
+        false
+    }
+
+    /// The cell of a retract result built only from retractions. A later merge
+    /// retracts this value again, so it must undo the accumulated retractions.
+    fn retraction_result(&self) -> crate::Result<ArrayRef> {
+        self.result()
+    }
+
+    /// Whether retracting `retraction_result` later has the same effect as
+    /// the retractions it was built from. Only then may a merge of
+    /// retractions be kept as one row.
+    fn replays_retraction(&self) -> bool {
+        false
+    }
+
+    /// Whether adding the result of retractions and later adds has the same
+    /// effect as replaying them one by one.
+    fn retracts_into_add(&self) -> bool {
+        false
+    }
+
+    /// Whether retracting this cell discards every value before it.
+    fn retraction_discards(&self, _array: &dyn Array, _row_idx: usize) -> bool {
+        false
+    }
+
+    /// Tells whether the next groups are merged by a flush, whose result
+    /// later merges with earlier files. `Some(true)` fails when the group
+    /// overflows a checked sum, `Some(false)` only reports it.
+    fn follow_flush(&mut self, _flush: Option<bool>) {}
+
+    /// Whether `result`, or `retraction_result` when `retraction`, has the
+    /// same effect in a later merge as the inputs. After `follow_flush`, a sum
+    /// that left its type on the way does not.
+    fn result_is_exact(&self, _retraction: bool) -> bool {
+        true
+    }
 }
 
 /// Construct an aggregator by `name` for a column of type `data_type`.
@@ -257,6 +300,22 @@ impl FieldAggregator for IgnoreRetractAgg {
     }
     fn result(&self) -> crate::Result<ArrayRef> {
         self.0.result()
+    }
+    fn start_empty(&mut self, nullable: bool) -> bool {
+        self.0.start_empty(nullable)
+    }
+    fn replays_retraction(&self) -> bool {
+        // Retractions change nothing, however many there are.
+        true
+    }
+    fn retracts_into_add(&self) -> bool {
+        self.0.retracts_into_add()
+    }
+    fn follow_flush(&mut self, flush: Option<bool>) {
+        self.0.follow_flush(flush);
+    }
+    fn result_is_exact(&self, retraction: bool) -> bool {
+        self.0.result_is_exact(retraction)
     }
 }
 

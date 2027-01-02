@@ -71,11 +71,36 @@ enum SumState {
     },
 }
 
+/// Follows the running sum of a write buffer group. One row can replace the
+/// rows of a DECIMAL or checked integer sum only when no running value leaves
+/// the type, because an overflow restarts or fails the sum where it happens.
+///
+/// The value before the group is not known here. A group that starts with
+/// retractions is followed from zero, from the first retracted value and from
+/// all values retracted before the first add, since these are what it most
+/// likely retracts from.
+#[derive(Debug, Default)]
+struct RunningSum {
+    /// Fail when a checked sum overflows from the first retracted value, or
+    /// from zero without one. Otherwise only `overflowed` is set.
+    fail: bool,
+    total: i256,
+    /// Whether the next input is the retraction the group starts with.
+    starts: bool,
+    first_retracted: i256,
+    retracted_before_add: i256,
+    /// Whether a value was added.
+    added: bool,
+    overflowed: bool,
+}
+
 #[derive(Debug)]
 pub(crate) struct SumAgg {
     field_name: String,
     state: SumState,
     fail_on_overflow: bool,
+    /// Set while a flush merges a type that can overflow.
+    running: Option<RunningSum>,
 }
 
 impl SumAgg {
@@ -107,7 +132,91 @@ impl SumAgg {
             field_name: field_name.to_string(),
             state,
             fail_on_overflow,
+            running: None,
         })
+    }
+
+    /// Whether a running value outside the type is lost or fails. A wrapping
+    /// sum is exact modulo the type.
+    fn can_overflow(&self) -> bool {
+        match self.state {
+            SumState::Decimal { .. } => true,
+            SumState::I8(_) | SumState::I16(_) | SumState::I32(_) | SumState::I64(_) => {
+                self.fail_on_overflow
+            }
+            SumState::F32(_) | SumState::F64(_) => false,
+        }
+    }
+
+    fn fits(&self, value: Option<i256>) -> bool {
+        let Some(value) = value else {
+            return false;
+        };
+        let within = |min: i64, max: i64| value >= i256::from(min) && value <= i256::from(max);
+        match self.state {
+            SumState::I8(_) => within(i8::MIN.into(), i8::MAX.into()),
+            SumState::I16(_) => within(i16::MIN.into(), i16::MAX.into()),
+            SumState::I32(_) => within(i32::MIN.into(), i32::MAX.into()),
+            SumState::I64(_) => within(i64::MIN, i64::MAX),
+            SumState::Decimal { precision, .. } => decimal_fits_precision(value, precision),
+            SumState::F32(_) | SumState::F64(_) => true,
+        }
+    }
+
+    /// Follows one input, see [`RunningSum`].
+    fn follow(&mut self, array: &dyn Array, row_idx: usize, add: bool) -> crate::Result<()> {
+        let Some(running) = &self.running else {
+            return Ok(());
+        };
+        let name = &self.field_name;
+        let value: i256 = match &self.state {
+            _ if array.is_null(row_idx) => i256::ZERO,
+            SumState::I8(_) => downcast::<Int8Array>(array, name)?.value(row_idx).into(),
+            SumState::I16(_) => downcast::<Int16Array>(array, name)?.value(row_idx).into(),
+            SumState::I32(_) => downcast::<Int32Array>(array, name)?.value(row_idx).into(),
+            SumState::I64(_) => downcast::<Int64Array>(array, name)?.value(row_idx).into(),
+            SumState::Decimal { .. } => decimal_value(array, row_idx, name)?,
+            SumState::F32(_) | SumState::F64(_) => unreachable!("not followed"),
+        };
+        let first_retracted = if running.starts && !add {
+            value
+        } else {
+            running.first_retracted
+        };
+        let added = running.added || add;
+        let retracted_before_add = if added {
+            Some(running.retracted_before_add)
+        } else {
+            running.retracted_before_add.checked_add(value)
+        };
+        let total = if add {
+            running.total.checked_add(value)
+        } else {
+            running.total.checked_sub(value)
+        };
+        let from = |start: Option<i256>| total?.checked_add(start?);
+        let fits_first = self.fits(from(Some(first_retracted)));
+        let fits =
+            fits_first && self.fits(total) && (!added || self.fits(from(retracted_before_add)));
+        if !fits_first && self.fail_on_overflow && running.fail {
+            return Err(overflow_error("sum", name));
+        }
+        if let Some(running) = &mut self.running {
+            running.starts = false;
+            running.first_retracted = first_retracted;
+            running.added = added;
+            // The rest is not used once a value does not fit `i256`.
+            running.retracted_before_add = retracted_before_add.unwrap_or_default();
+            running.total = total.unwrap_or_default();
+            running.overflowed |= !fits;
+        }
+        Ok(())
+    }
+
+    /// Whether an overflow fails here. A flush that follows the sum decides
+    /// in `follow`, and does not use the result of an overflowed sum.
+    fn fails(&self) -> bool {
+        self.fail_on_overflow && self.running.is_none()
     }
 }
 
@@ -117,6 +226,12 @@ impl FieldAggregator for SumAgg {
     }
 
     fn reset(&mut self) {
+        if let Some(running) = &mut self.running {
+            *running = RunningSum {
+                fail: running.fail,
+                ..RunningSum::default()
+            };
+        }
         match &mut self.state {
             SumState::I8(acc) => *acc = None,
             SumState::I16(acc) => *acc = None,
@@ -129,16 +244,18 @@ impl FieldAggregator for SumAgg {
     }
 
     fn agg(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
+        self.follow(array, row_idx, true)?;
         if array.is_null(row_idx) {
             return Ok(());
         }
+        let fails = self.fails();
         match &mut self.state {
             SumState::I8(acc) => {
                 let v = downcast::<Int8Array>(array, &self.field_name)?.value(row_idx);
                 *acc = Some(match *acc {
                     None => v,
                     Some(prev) => {
-                        if self.fail_on_overflow {
+                        if fails {
                             prev.checked_add(v)
                                 .ok_or_else(|| overflow_error("sum", &self.field_name))?
                         } else {
@@ -152,7 +269,7 @@ impl FieldAggregator for SumAgg {
                 *acc = Some(match *acc {
                     None => v,
                     Some(prev) => {
-                        if self.fail_on_overflow {
+                        if fails {
                             prev.checked_add(v)
                                 .ok_or_else(|| overflow_error("sum", &self.field_name))?
                         } else {
@@ -166,7 +283,7 @@ impl FieldAggregator for SumAgg {
                 *acc = Some(match *acc {
                     None => v,
                     Some(prev) => {
-                        if self.fail_on_overflow {
+                        if fails {
                             prev.checked_add(v)
                                 .ok_or_else(|| overflow_error("sum", &self.field_name))?
                         } else {
@@ -180,7 +297,7 @@ impl FieldAggregator for SumAgg {
                 *acc = Some(match *acc {
                     None => v,
                     Some(prev) => {
-                        if self.fail_on_overflow {
+                        if fails {
                             prev.checked_add(v)
                                 .ok_or_else(|| overflow_error("sum", &self.field_name))?
                         } else {
@@ -204,7 +321,7 @@ impl FieldAggregator for SumAgg {
                     Some(prev) => prev.checked_add(v),
                 };
                 let next = next.filter(|value| decimal_fits_precision(*value, *precision));
-                if next.is_none() && self.fail_on_overflow {
+                if next.is_none() && fails {
                     return Err(overflow_error("sum", &self.field_name));
                 }
                 *acc = next;
@@ -233,14 +350,16 @@ impl FieldAggregator for SumAgg {
     }
 
     fn retract(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
+        self.follow(array, row_idx, false)?;
         if array.is_null(row_idx) {
             return Ok(());
         }
+        let fails = self.fails();
         macro_rules! retract_integer {
             ($array_type:ty, $acc:expr) => {{
                 let value = downcast::<$array_type>(array, &self.field_name)?.value(row_idx);
                 let previous = $acc.unwrap_or(0);
-                let result = if self.fail_on_overflow {
+                let result = if fails {
                     previous
                         .checked_sub(value)
                         .ok_or_else(|| overflow_error("sum", &self.field_name))?
@@ -269,7 +388,7 @@ impl FieldAggregator for SumAgg {
                     .unwrap_or(i256::ZERO)
                     .checked_sub(value)
                     .filter(|result| decimal_fits_precision(*result, *precision));
-                if next.is_none() && self.fail_on_overflow {
+                if next.is_none() && fails {
                     return Err(overflow_error("sum", &self.field_name));
                 }
                 *acc = next;
@@ -297,6 +416,81 @@ impl FieldAggregator for SumAgg {
                 // sum yields a NULL cell rather than a silently out-of-range
                 // Decimal.
                 let fitted = acc.filter(|v| decimal_fits_precision(*v, *precision));
+                decimal_array(*precision, *scale, fitted, "sum", &self.field_name)?
+            }
+        })
+    }
+
+    fn start_empty(&mut self, nullable: bool) -> bool {
+        if let Some(running) = &mut self.running {
+            running.starts = true;
+        }
+        if !nullable {
+            match &mut self.state {
+                SumState::I8(acc) => *acc = Some(0),
+                SumState::I16(acc) => *acc = Some(0),
+                SumState::I32(acc) => *acc = Some(0),
+                SumState::I64(acc) => *acc = Some(0),
+                SumState::F32(acc) => *acc = Some(0.0),
+                SumState::F64(acc) => *acc = Some(0.0),
+                SumState::Decimal { acc, .. } => *acc = Some(i256::ZERO),
+            }
+        }
+        true
+    }
+
+    fn replays_retraction(&self) -> bool {
+        // Retracting the negated sum subtracts the same total.
+        true
+    }
+
+    fn retracts_into_add(&self) -> bool {
+        true
+    }
+
+    fn follow_flush(&mut self, flush: Option<bool>) {
+        self.running = flush
+            .filter(|_| self.can_overflow())
+            .map(|fail| RunningSum {
+                fail,
+                ..RunningSum::default()
+            });
+    }
+
+    fn result_is_exact(&self, retraction: bool) -> bool {
+        self.running.as_ref().is_none_or(|running| {
+            !running.overflowed && (!retraction || self.fits(i256::ZERO.checked_sub(running.total)))
+        })
+    }
+
+    fn retraction_result(&self) -> crate::Result<ArrayRef> {
+        macro_rules! negate_integer {
+            ($acc:expr) => {
+                match $acc {
+                    Some(value) if self.fail_on_overflow => Some(
+                        value
+                            .checked_neg()
+                            .ok_or_else(|| overflow_error("sum", &self.field_name))?,
+                    ),
+                    other => other.map(|value| value.wrapping_neg()),
+                }
+            };
+        }
+        Ok(match &self.state {
+            SumState::I8(acc) => Arc::new(Int8Array::from(vec![negate_integer!(*acc)])),
+            SumState::I16(acc) => Arc::new(Int16Array::from(vec![negate_integer!(*acc)])),
+            SumState::I32(acc) => Arc::new(Int32Array::from(vec![negate_integer!(*acc)])),
+            SumState::I64(acc) => Arc::new(Int64Array::from(vec![negate_integer!(*acc)])),
+            SumState::F32(acc) => Arc::new(Float32Array::from(vec![acc.map(|value| -value)])),
+            SumState::F64(acc) => Arc::new(Float64Array::from(vec![acc.map(|value| -value)])),
+            SumState::Decimal {
+                precision,
+                scale,
+                acc,
+            } => {
+                let fitted = acc
+                    .and_then(|value| value.checked_neg())
+                    .filter(|v| decimal_fits_precision(*v, *precision));
                 decimal_array(*precision, *scale, fitted, "sum", &self.field_name)?
             }
         })
@@ -1955,5 +2149,75 @@ mod tests {
         let out = agg.result().unwrap();
         let v = out.as_any().downcast_ref::<Int8Array>().unwrap().value(0);
         assert_eq!(v, 3);
+    }
+
+    /// A flush only merges a sum whose running values stay in the type, from
+    /// zero and from the values the group retracts first.
+    #[test]
+    fn test_followed_sum_reports_running_overflow() {
+        // (value, add), and whether one row can replace the rows.
+        let cases: [(&[(i128, bool)], bool); 8] = [
+            (&[(50, false), (60, true), (60, false), (70, true)], true),
+            (&[(-80, false), (60, true), (60, false), (-70, true)], false),
+            (&[(0, false), (80, true), (80, true), (-70, true)], false),
+            // Only from the first retracted value.
+            (&[(5, false), (90, true), (12, true), (-20, true)], false),
+            // Only from both retracted values.
+            (&[(-5, false), (10, false), (90, true), (8, true)], true),
+            (&[(5, false), (10, false), (90, true), (12, true)], false),
+            (&[(80, true), (80, true), (70, false)], false),
+            (&[(60, false), (60, false)], false),
+        ];
+        for (rows, exact) in cases {
+            let input = Decimal128Array::from(rows.iter().map(|row| row.0).collect::<Vec<_>>())
+                .with_precision_and_scale(2, 0)
+                .unwrap();
+            let mut agg = sum_agg(DataType::Decimal(DecimalType::new(2, 0).unwrap()));
+            agg.follow_flush(Some(true));
+            agg.reset();
+            if !rows[0].1 {
+                assert!(agg.start_empty(true));
+            }
+            for (index, row) in rows.iter().enumerate() {
+                if row.1 {
+                    agg.agg(&input, index).unwrap();
+                } else {
+                    agg.retract(&input, index).unwrap();
+                }
+            }
+            let only_retractions = rows.iter().all(|row| !row.1);
+            assert_eq!(agg.result_is_exact(only_retractions), exact, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn test_followed_checked_sum_fails_like_a_plain_sum() {
+        let input = Int64Array::from(vec![0, i64::MAX, 1, i64::MIN]);
+        let agg = |fail| {
+            let mut agg =
+                SumAgg::new_with_overflow("v", &DataType::BigInt(BigIntType::new()), true).unwrap();
+            agg.follow_flush(Some(fail));
+            agg.reset();
+            assert!(agg.start_empty(true));
+            agg
+        };
+        for fail in [true, false] {
+            let mut agg = agg(fail);
+            agg.retract(&input, 0).unwrap();
+            agg.agg(&input, 1).unwrap();
+            assert_eq!(agg.agg(&input, 2).is_err(), fail);
+            assert!(fail || !agg.result_is_exact(false));
+        }
+        // 0 - MIN overflows, but not when the sum was MIN before.
+        let mut agg = agg(true);
+        agg.retract(&input, 3).unwrap();
+        agg.agg(&input, 3).unwrap();
+        assert!(!agg.result_is_exact(false));
+
+        // Reads do not follow the sum.
+        agg.follow_flush(None);
+        agg.reset();
+        assert!(agg.start_empty(true));
+        assert!(agg.retract(&input, 3).is_err());
     }
 }

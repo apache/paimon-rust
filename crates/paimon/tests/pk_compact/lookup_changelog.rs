@@ -521,22 +521,24 @@ async fn lookup_partial_update_preserves_a_single_sequence_group_retract() {
     assert!(read(&table, Some(&["value"])).await.is_empty());
     assert!(events(&table, 0, deleted).await.is_empty());
     write_batch(&table, &batch(11, 7, 0)).await;
-    let end = compact(&table).await;
-    assert_eq!(
-        events(&table, deleted, end).await,
-        expected(&[("+I", 1, 7)])
-    );
-    let actual = read(&table, Some(&["value"])).await;
-    assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-    assert_eq!(
+    // The retained retraction still subtracts 5 from the later insert, as
+    // when both rows merge in one read (apache/paimon#11273).
+    let value = |actual: Vec<RecordBatch>| {
+        assert_eq!(actual.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
         actual[0]
             .column(0)
             .as_any()
             .downcast_ref::<Int32Array>()
             .unwrap()
-            .value(0),
-        7
+            .value(0)
+    };
+    assert_eq!(value(read(&table, Some(&["value"])).await), 2);
+    let end = compact(&table).await;
+    assert_eq!(
+        events(&table, deleted, end).await,
+        expected(&[("+I", 1, 2)])
     );
+    assert_eq!(value(read(&table, Some(&["value"])).await), 2);
 }
 
 #[tokio::test]

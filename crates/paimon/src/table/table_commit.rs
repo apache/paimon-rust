@@ -2387,6 +2387,8 @@ impl TableCommit {
                     self.validate_deleted_files(&entries, latest_snapshot)
                         .await?;
                 }
+                self.check_merge_fan_in(latest_snapshot, base_data_files.as_deref(), &entries)
+                    .await?;
 
                 let indexes = self
                     .resolve_indexes(
@@ -2442,6 +2444,8 @@ impl TableCommit {
                         &CommitKind::OVERWRITE,
                         check_from_snapshot,
                     )
+                    .await?;
+                self.check_merge_fan_in(latest_snapshot, base_data_files.as_deref(), &entries)
                     .await?;
 
                 let indexes = self
@@ -2874,6 +2878,121 @@ impl TableCommit {
         )
         .await?;
         Ok(Some(base_data_files))
+    }
+
+    /// A partial-update writer keeps a key group exact across its flushes by
+    /// writing its further rows to further files, which overlap the other
+    /// files of their bucket. Compaction refuses to merge more than
+    /// `MAX_MERGE_INPUT_STREAMS` sorted runs, so a publication that adds
+    /// files to a partial-update bucket fails when the bucket would then hold
+    /// more, unless it already did. Every attempt counts the latest snapshot,
+    /// and an overwrite counts only the files it keeps. Data manifests are
+    /// only read when the manifest list does not show that the bucket holds
+    /// few enough files.
+    async fn check_merge_fan_in(
+        &self,
+        latest_snapshot: &Option<Snapshot>,
+        base: Option<&[ManifestEntry]>,
+        entries: &[ManifestEntry],
+    ) -> Result<()> {
+        if self.table.schema().primary_keys().is_empty()
+            || CoreOptions::new(self.table.schema().options()).merge_engine()?
+                != crate::spec::MergeEngine::PartialUpdate
+        {
+            return Ok(());
+        }
+        // Postpone files are not merged as sorted runs of one bucket.
+        let buckets = entries
+            .iter()
+            .filter(|entry| *entry.kind() == FileKind::Add && entry.bucket() != POSTPONE_BUCKET)
+            .map(|entry| (entry.partition().to_vec(), entry.bucket()))
+            .collect::<HashSet<_>>();
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        let limit = super::table_read::MAX_MERGE_INPUT_STREAMS;
+        let scanned;
+        let base = match (base, latest_snapshot) {
+            (Some(base), _) => base,
+            (None, None) => &[],
+            (None, Some(snapshot)) => {
+                let manifests = self.snapshot_manager.read_data_manifests(snapshot).await?;
+                let active: i64 = manifests
+                    .iter()
+                    .map(|manifest| manifest.num_added_files() - manifest.num_deleted_files())
+                    .sum();
+                let filter =
+                    self.build_entries_partition_filter(&entries.iter().collect::<Vec<_>>())?;
+                let partition_fields = self.table.schema().partition_fields();
+                let manifests = manifests
+                    .into_iter()
+                    .filter(|manifest| {
+                        filter.as_ref().is_none_or(|filter| {
+                            filter.matches_manifest(manifest, &partition_fields)
+                        }) && match (manifest.min_bucket(), manifest.max_bucket()) {
+                            (Some(min), Some(max)) => buckets
+                                .iter()
+                                .any(|(_, bucket)| (min..=max).contains(bucket)),
+                            _ => true,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let added: i64 = manifests
+                    .iter()
+                    .map(ManifestFileMeta::num_added_files)
+                    .sum();
+                if active.min(added) + entries.len() as i64 <= limit as i64 {
+                    return Ok(());
+                }
+                scanned = super::snapshot_manifest::read_manifest_entries(
+                    &self.snapshot_manager,
+                    &manifests,
+                    filter.as_ref(),
+                )
+                .await?;
+                &scanned
+            }
+        };
+        let comparator = super::merge_tree_split_generator::KeyComparator::from_table_schema(
+            self.table.schema(),
+        );
+        let runs = |entries: Vec<ManifestEntry>| {
+            let mut files = HashMap::<_, Vec<DataFileMeta>>::new();
+            for entry in merge_active_entries(entries) {
+                let key = (entry.partition().to_vec(), entry.bucket());
+                if buckets.contains(&key) {
+                    files.entry(key).or_default().push(entry.file().clone());
+                }
+            }
+            files
+                .into_iter()
+                .map(|(key, files)| {
+                    let runs = match &comparator {
+                        Some(comparator) => {
+                            super::merge_tree_split_generator::pack_sorted_runs(files, comparator)
+                                .len()
+                        }
+                        None => files.len(),
+                    };
+                    (key, runs)
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let before = runs(base.to_vec());
+        for (key, after) in runs(base.iter().chain(entries).cloned().collect()) {
+            // A bucket that already held more stays as it was before this check.
+            if after > limit && before.get(&key).is_none_or(|before| *before <= limit) {
+                let bucket = key.1;
+                return Err(crate::Error::Unsupported {
+                    message: format!(
+                        "Bucket {bucket} would hold {after} overlapping sorted runs, more than \
+                         compaction merges ({limit}). Compact the bucket first, or write these \
+                         changes in fewer flushes or commits"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Java PrimaryKeyConflictDetection: each positive level is a sorted run

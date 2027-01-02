@@ -216,9 +216,10 @@ impl MergeFunction for CompactReducer {
                 // DELETE can cancel its own state. First-value aggregators
                 // also carry an initialized flag that DELETE payloads do not
                 // serialize. Keep the sources until replay is safe. An
-                // UPDATE_BEFORE state only comes from remove-record-on-delete
+                // UPDATE_BEFORE state comes from remove-record-on-delete
                 // without sequence groups, where a replayed UPDATE_BEFORE
-                // writes its non-null fields like an INSERT.
+                // writes its non-null fields like an INSERT, or from sequence
+                // groups that only retracted, whose result is retracted again.
                 return Err(crate::Error::Unsupported {
                     message:
                         "Compaction cannot preserve DELETE aggregate state for this merge engine"
