@@ -16,27 +16,39 @@
 # under the License.
 
 header:
-  license:
-    spdx-id: Apache-2.0
-    copyright-owner: Apache Software Foundation
+  - license: &apache
+      spdx-id: Apache-2.0
+      copyright-owner: Apache Software Foundation
 
-  paths-ignore:
-    - "LICENSE"
-    - "NOTICE"
-    - "Cargo.lock"
-    - ".gitattributes"
-    - ".github/PULL_REQUEST_TEMPLATE.md"
-    - "paimon-python/pypaimon/tests/resources/btree/expected.json"
-    - "paimon-python/pypaimon/tests/resources/calendar_extract_java.jsonl"
-    - "crates/paimon/tests/**/*.json"
-    - "crates/paimon/testdata/**"
-    - "bindings/go/tests/testdata/**"
-    - "third-party-licenses/i_key_sort-0.10.3.LICENSE"
-    - "third-party-licenses/jieba-rs-0.10.3.LICENSE"
-    - "third-party-licenses/openssl-1.1.1.LICENSE"
-    - "**/go.sum"
-    - "**/DEPENDENCIES.*.tsv"
-    - ".devcontainer/devcontainer.json"
-    - "bindings/python/python/pypaimon_rust/py.typed"
+    paths-ignore:
+      - "LICENSE"
+      - "NOTICE"
+      - "Cargo.lock"
+      - ".gitattributes"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
+      - "docs/pypaimon/**"
+      - "docs/static/img/**"
+      - "paimon-python/pypaimon/tests/resources/btree/expected.json"
+      - "paimon-python/pypaimon/tests/resources/calendar_extract_java.jsonl"
+      - "crates/paimon/tests/**/*.json"
+      - "crates/paimon/testdata/**"
+      - "bindings/go/tests/testdata/**"
+      - "third-party-licenses/i_key_sort-0.10.3.LICENSE"
+      - "third-party-licenses/jieba-rs-0.10.3.LICENSE"
+      - "third-party-licenses/openssl-1.1.1.LICENSE"
+      - "**/go.sum"
+      - "**/DEPENDENCIES.*.tsv"
+      - ".devcontainer/devcontainer.json"
+      - "bindings/python/python/pypaimon_rust/py.typed"
 
-  comment: on-failure
+    comment: on-failure
+
+  # Docusaurus front matter, MDX imports and SVG opening tags precede the header.
+  - license: *apache
+    paths:
+      - "docs/pypaimon/**"
+      - "docs/static/img/**"
+    paths-ignore:
+      - "docs/pypaimon/sidebar.json"
+    license-location-threshold: 256
+    comment: on-failure

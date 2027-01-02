@@ -19,20 +19,50 @@ under the License.
 
 # Documentation
 
-This directory contains the source files for the Apache Paimon Rust documentation site, built with [MkDocs](https://www.mkdocs.org/) and the [Material for MkDocs](https://squidfunk.github.io/mkdocs-material/) theme.
+The [main Paimon documentation site](https://paimon.apache.org/docs/master/)
+publishes the PyPaimon and Rust guides from this repository.
 
-## Prerequisites
+## PyPaimon
+
+Edit Markdown and MDX in [pypaimon/pages](pypaimon/pages). Add new pages to
+[pypaimon/sidebar.json](pypaimon/sidebar.json) with IDs such as `pypaimon/reading`.
+Put diagrams in [static/img/pypaimon](static/img/pypaimon) and refer to them
+from a page with `../../static/img/pypaimon/example.svg`. The site keeps the
+existing [PyPaimon URLs](https://paimon.apache.org/docs/master/pypaimon/).
+
+To preview both sections, check out [apache/paimon](https://github.com/apache/paimon)
+next to this repository. With Node.js 20 and Yarn installed, run the following
+from the root of this repository.
+
+```bash
+export PAIMON_RUST_DIR="$PWD"
+cd ../paimon/docs
+yarn install --frozen-lockfile
+yarn start
+```
+
+Visit http://localhost:3000/docs/master/pypaimon/. Run `yarn sync:rust` in a
+second terminal with the same environment and working directory after editing
+the source files. Use `yarn build` for a production build. The documentation
+workflow runs that build for changes to these guides.
+
+## Standalone Rust site
+
+The standalone site builds [src](src) with [MkDocs](https://www.mkdocs.org/)
+and the [Material for MkDocs](https://squidfunk.github.io/mkdocs-material/) theme.
+
+### Prerequisites
 
 - Python 3.8+
 - pip3
 
-## Setup
+### Setup
 
 ```bash
 pip3 install mkdocs-material
 ```
 
-## Development
+### Development
 
 Preview the docs locally with live reload:
 
@@ -43,7 +73,7 @@ mkdocs serve
 
 Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
 
-## Build
+### Build
 
 Generate the static site:
 
