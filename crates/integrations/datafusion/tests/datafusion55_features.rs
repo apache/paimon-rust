@@ -17,10 +17,14 @@
 
 mod common;
 
+use datafusion::arrow::array::AsArray;
+use datafusion::arrow::datatypes::Int32Type;
 use datafusion::common::JoinType;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::collect;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+use datafusion::physical_plan::{collect, ExecutionPlan};
+use futures::TryStreamExt;
 use std::sync::Arc;
 
 fn join_type(plan: &LogicalPlan) -> Option<JoinType> {
@@ -156,4 +160,66 @@ async fn new_array_functions_run_on_paimon_columns() {
         .await,
         4
     );
+}
+
+/// The partitions of a min/max query share one dynamic filter. Run them one after
+/// another, in every order, so the result doesn't depend on task scheduling.
+#[tokio::test]
+async fn min_max_dynamic_filter_keeps_bound_when_a_partition_is_filtered_out() {
+    fn partial_aggregate(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        match plan.downcast_ref::<AggregateExec>() {
+            Some(agg) if *agg.mode() == AggregateMode::Partial => Arc::clone(plan),
+            _ => partial_aggregate(plan.children()[0]),
+        }
+    }
+
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    common::exec(&ctx, "SET datafusion.execution.target_partitions = 3").await;
+    for format in ["parquet", "orc", "avro"] {
+        let table = format!("paimon.test_db.min_max_{format}");
+        common::exec(
+            &ctx,
+            &format!("CREATE TABLE {table} (p STRING, v INT, w INT) PARTITIONED BY (p) WITH ('file.format' = '{format}')"),
+        )
+        .await;
+        // After 'a', the filter is `v < 5 OR w > 20`. It rejects 'b' but must keep 'c'.
+        common::exec(
+            &ctx,
+            &format!("INSERT INTO {table} VALUES ('a', 5, 20), ('b', 6, 10), ('c', 0, 1)"),
+        )
+        .await;
+
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let frame = ctx
+                .sql(&format!("SELECT min(v), max(w) FROM {table}"))
+                .await
+                .unwrap();
+            let plan = partial_aggregate(&frame.create_physical_plan().await.unwrap());
+            assert_eq!(plan.properties().output_partitioning().partition_count(), 3);
+
+            let (mut min, mut max) = (None, None);
+            for partition in order {
+                let batches = plan
+                    .execute(partition, Arc::new(TaskContext::default()))
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                for batch in batches {
+                    let v = batch.column(0).as_primitive::<Int32Type>();
+                    let w = batch.column(1).as_primitive::<Int32Type>();
+                    min = min.into_iter().chain(v.iter().flatten()).min();
+                    max = max.into_iter().chain(w.iter().flatten()).max();
+                }
+            }
+            assert_eq!((min, max), (Some(0), Some(20)), "{format} {order:?}");
+        }
+    }
 }

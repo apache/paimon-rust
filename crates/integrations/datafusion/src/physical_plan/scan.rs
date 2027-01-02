@@ -1266,6 +1266,9 @@ impl PaimonTableScan {
                 }
                 Ok(batch)
             });
+            // Like FilterExec, drop batches the filters emptied. Consumers such as
+            // the min/max dynamic filter can lose their bound on 0-row input.
+            let stream = stream.try_filter(|batch| futures::future::ready(batch.num_rows() > 0));
 
             Ok::<_, datafusion::error::DataFusionError>(RecordBatchStreamAdapter::new(
                 schema,
@@ -3358,6 +3361,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(collect_ids(&batches), vec![3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn test_scan_skips_batches_emptied_by_runtime_filter() {
+        for (min_id, expected) in [(2, vec![vec![3], vec![4, 5]]), (5, vec![])] {
+            let scan = PaimonTableScan::new(
+                test_schema(),
+                dummy_table(),
+                test_read_type(),
+                None,
+                vec![Arc::from(Vec::new())],
+                None,
+                false,
+                None,
+                None,
+                true,
+            );
+            let filter: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("id", 0)),
+                Operator::Gt,
+                lit(min_id),
+            ));
+            let filtered = scan
+                .handle_child_pushdown_result(
+                    FilterPushdownPhase::Post,
+                    ChildPushdownResult {
+                        parent_filters: vec![ChildFilterPushdownResult {
+                            filter,
+                            child_results: Vec::new(),
+                        }],
+                        self_filters: Vec::new(),
+                    },
+                    &ConfigOptions::default(),
+                )
+                .unwrap()
+                .updated_node
+                .unwrap();
+            // Return the rows unfiltered, like readers without a decoder filter.
+            let batches = filtered
+                .downcast_ref::<PaimonTableScan>()
+                .unwrap()
+                .execute_with(0, SessionContext::new().task_ctx(), |_, _| {
+                    let batches = [vec![1, 2], vec![2, 3], vec![4, 5]].map(|ids| {
+                        Ok(RecordBatch::try_new(
+                            test_schema(),
+                            vec![Arc::new(Int32Array::from(ids))],
+                        )
+                        .unwrap())
+                    });
+                    Ok(Box::pin(futures::stream::iter(batches)))
+                })
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let ids = batches
+                .iter()
+                .map(|batch| collect_ids(std::slice::from_ref(batch)))
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected, "id > {min_id}");
+
+            let metrics = filtered.metrics().unwrap();
+            let rows = expected.iter().map(Vec::len).sum::<usize>();
+            assert_eq!(metrics.output_rows(), Some(rows), "id > {min_id}");
+        }
     }
 
     fn collect_ids(batches: &[RecordBatch]) -> Vec<i32> {
