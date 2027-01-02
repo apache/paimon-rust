@@ -19,50 +19,54 @@ under the License.
 
 # Documentation
 
-This directory contains the source files for the Apache Paimon Rust documentation site, built with [MkDocs](https://www.mkdocs.org/) and the [Material for MkDocs](https://squidfunk.github.io/mkdocs-material/) theme.
+The [Rust](https://paimon.apache.org/docs/master/rust/) and
+[PyPaimon](https://paimon.apache.org/docs/master/pypaimon/) guides use the
+same Docusaurus site, navigation and search as the main Paimon documentation.
 
-## Prerequisites
+## Preview and build
 
-- Python 3.8+
-- pip3
-
-## Setup
-
-```bash
-pip3 install mkdocs-material
-```
-
-## Development
-
-Preview the docs locally with live reload:
+From this directory, use Node.js 20 or later, Yarn Classic and Git.
 
 ```bash
-cd docs
-mkdocs serve
+yarn start
+yarn build
+yarn serve
 ```
 
-Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.
+Open http://localhost:3000/docs/master/rust/ or
+http://localhost:3000/docs/master/pypaimon/ after starting the development
+server. Run `yarn sync` in a second terminal here to refresh the imported
+files after editing. The production build writes the full site to `build/`.
+The documentation workflow runs `yarn build` for changes under `docs/`.
 
-## Build
-
-Generate the static site:
+The first build checks out the documentation directory from
+[apache/paimon](https://github.com/apache/paimon) under `.paimon/` and
+installs dependencies from its lockfile. Later builds refresh that checkout.
+To use a local copy instead, set `PAIMON_DIR` to its repository root before
+running the commands above.
 
 ```bash
-cd docs
-mkdocs build
+export PAIMON_DIR=/path/to/paimon
 ```
 
-The output will be in the `docs/site/` directory.
+## Rust
 
-## Performance Report
+Edit Markdown or MDX in [rust/pages](rust/pages) and add new pages to
+[rust/sidebar.json](rust/sidebar.json) with IDs such as `rust/architecture`.
+Keep the [TPC-DS report](rust/pages/benchmark.md) with the Rust guides.
+Use Docusaurus front matter, relative page links and `:::note` or
+`:::warning` blocks.
 
-The TPC-DS SF100 performance report is maintained as
-`docs/src/benchmark.md` and is included in the MkDocs navigation. Preview it
-as part of the documentation site:
+## PyPaimon
 
-```bash
-cd docs
-mkdocs serve
-```
+Edit Markdown or MDX in [pypaimon/pages](pypaimon/pages) and add new pages to
+[pypaimon/sidebar.json](pypaimon/sidebar.json) with IDs such as `pypaimon/reading`.
+Put diagrams in [static/img/pypaimon](static/img/pypaimon) and refer to them
+from a page with `../../static/img/pypaimon/example.svg`.
 
-Then open <http://127.0.0.1:8000/benchmark/>.
+## Publishing
+
+The main site imports both sections from this repository. Master tracks
+`main` and release builds use a pinned revision. The website still invokes
+`mkdocs build` to populate the old `/docs/rust/` paths. The template in
+[legacy](legacy) redirects those paths to the corresponding versioned guides.
