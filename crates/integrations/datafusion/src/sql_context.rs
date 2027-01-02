@@ -70,7 +70,8 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionState;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr as LogicalExpr, LogicalPlan, LogicalPlanBuilder, Volatility,
+    ColumnarValue, Distinct, Expr as LogicalExpr, LogicalPlan, LogicalPlanBuilder, TableSource,
+    Volatility,
 };
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::parser::Statement as DataFusionStatement;
@@ -106,7 +107,10 @@ use paimon::table::Table;
 
 use crate::catalog::{PaimonCatalogProvider, PaimonSchemaProvider};
 use crate::error::to_datafusion_error;
+use crate::full_text_search::FullTextSearchTableProvider;
+use crate::hybrid_search::HybridSearchTableProvider;
 use crate::table::PaimonTableProvider;
+use crate::vector_search::VectorSearchTableProvider;
 use crate::{BlobReaderRegistry, DynamicOptions};
 
 /// A SQL context that supports registering multiple Paimon catalogs and executing SQL.
@@ -601,7 +605,18 @@ impl SQLContext {
                 ))
                 .await?
             };
-            binary_changed || regex_changed || lateral_changed || compat_changed || max_pt_changed
+            // EXPLAIN is handled later, once its SQL functions are expanded.
+            let columns_changed =
+                matches!(
+                    &statements[0],
+                    Statement::Insert(_) | Statement::Prepare { .. }
+                ) && Box::pin(self.fill_insert_columns(&mut statements[0], options)).await?;
+            binary_changed
+                || regex_changed
+                || lateral_changed
+                || compat_changed
+                || max_pt_changed
+                || columns_changed
         };
         // Native index builds can run deep read pipelines. Dispatch CALL before
         // entering the large DDL and query executor's stack frame.
@@ -1037,7 +1052,7 @@ impl SQLContext {
                     .catalog
                     .default_schema
                     .clone();
-                let expanded = crate::sql_function::expand_statement(
+                let mut expanded = crate::sql_function::expand_statement(
                     &self.ctx.state(),
                     statement,
                     &self.catalogs,
@@ -1045,6 +1060,7 @@ impl SQLContext {
                     &current_database,
                 )
                 .await?;
+                Box::pin(self.fill_insert_columns(&mut expanded, options)).await?;
                 let sql = expanded.to_string();
                 if statement_insert(&expanded).is_some_and(sparse_insert_needs_planning) {
                     return Box::pin(self.insert_with_columns(
@@ -1067,6 +1083,82 @@ impl SQLContext {
             }
             _ => crate::read_files::sql(&self.ctx, sql, options).await,
         }
+    }
+
+    /// List the persisted columns of a positional INSERT into a data-evolution
+    /// table, so DataFusion does not count the virtual `_ROW_ID`. Returns
+    /// whether the statement changed.
+    async fn fill_insert_columns(
+        &self,
+        statement: &mut Statement,
+        options: SQLOptions,
+    ) -> DFResult<bool> {
+        let Some(insert) = statement_insert_mut(statement) else {
+            return Ok(false);
+        };
+        // INSERT OVERWRITE ... PARTITION has its own handler, which already
+        // works on the persisted columns.
+        if !insert.columns.is_empty()
+            || !insert.after_columns.is_empty()
+            || insert.partitioned.is_some()
+        {
+            return Ok(false);
+        }
+        let (TableObject::TableName(name), Some(source)) = (&insert.table, &insert.source) else {
+            return Ok(false);
+        };
+        let name =
+            object_name_to_table_reference(name.clone(), self.ctx.enable_ident_normalization())?;
+        // The planner reports a target that cannot be resolved.
+        let Ok(provider) = self.ctx.table_provider(name).await else {
+            return Ok(false);
+        };
+        let Some(provider) = provider.downcast_ref::<PaimonTableProvider>() else {
+            return Ok(false);
+        };
+        let schema = provider.table().schema();
+        if !schema.core_options().data_evolution_enabled() {
+            return Ok(false);
+        }
+        // `SELECT *` from another data-evolution table also returns `_ROW_ID`.
+        if !matches!(source.body.as_ref(), SetExpr::Values(_)) {
+            // The planner reports a source that cannot be planned.
+            let source = crate::read_files::sql(&self.ctx, &source.to_string(), options).await;
+            if let Ok(source) = source {
+                let plan = source.logical_plan();
+                let origins: Vec<_> = (0..plan.schema().fields().len())
+                    .map(|index| column_origin(plan, index))
+                    .collect();
+                let width = schema.fields().len();
+                let row_id = origins
+                    .iter()
+                    .position(|origin| *origin != ColumnOrigin::Other);
+                // As the one extra column at the end it lines up with the
+                // target's own `_ROW_ID` and is not written, so keep the
+                // positional mapping.
+                if origins.len() == width + 1
+                    && row_id == Some(width)
+                    && origins[width] == ColumnOrigin::RowId
+                {
+                    return Ok(false);
+                }
+                // Anywhere else it would be written as if it were user data.
+                if let Some(index) = row_id.filter(|_| origins.len() == width) {
+                    return Err(DataFusionError::Plan(format!(
+                        "Column {} of the INSERT source contains the virtual {ROW_ID_FIELD_NAME} \
+                         of a data-evolution table. Leave it out of the source, or list the \
+                         target columns to write it",
+                        index + 1
+                    )));
+                }
+            }
+        }
+        insert.columns = schema
+            .fields()
+            .iter()
+            .map(|field| ObjectName::from(vec![Ident::with_quote('"', field.name())]))
+            .collect();
+        Ok(true)
     }
 
     async fn insert_with_columns(
@@ -1235,7 +1327,7 @@ impl SQLContext {
                 .await;
             }
         }
-        let expanded = crate::sql_function::expand_sql(
+        let mut expanded = crate::sql_function::expand_sql(
             &self.ctx.state(),
             &rewritten_sql,
             &self.catalogs,
@@ -1243,6 +1335,13 @@ impl SQLContext {
             &current_database,
         )
         .await?;
+        if let Ok((mut statements, _)) = parse_sql_statements(&expanded) {
+            if statements.len() == 1
+                && Box::pin(self.fill_insert_columns(&mut statements[0], sql_options)).await?
+            {
+                expanded = statements[0].to_string();
+            }
+        }
         crate::read_files::sql(&self.ctx, &expanded, sql_options).await
     }
 
@@ -4456,6 +4555,141 @@ fn statement_insert(statement: &Statement) -> Option<&Insert> {
     match inner {
         Statement::Insert(insert) => Some(insert),
         _ => None,
+    }
+}
+
+fn statement_insert_mut(statement: &mut Statement) -> Option<&mut Insert> {
+    let inner = match statement {
+        Statement::Prepare { statement, .. } | Statement::Explain { statement, .. } => {
+            statement.as_mut()
+        }
+        statement => statement,
+    };
+    match inner {
+        Statement::Insert(insert) => Some(insert),
+        _ => None,
+    }
+}
+
+/// What an output column of a query contains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnOrigin {
+    /// The unchanged virtual `_ROW_ID` of a data-evolution table.
+    RowId,
+    /// Stored columns and computed values, whatever their name is.
+    Other,
+    /// The virtual `_ROW_ID` in some rows only, or it cannot be ruled out.
+    Mixed,
+}
+
+/// Follows output column `index` of `plan` down to the table scans it comes from.
+fn column_origin(plan: &LogicalPlan, index: usize) -> ColumnOrigin {
+    let from_input = |input: &LogicalPlan, column: &Column| {
+        input
+            .schema()
+            .maybe_index_of_column(column)
+            .map(|index| column_origin(input, index))
+    };
+    // A select list can compute a column and still call it `_ROW_ID`.
+    let from_expr = |mut expr: &LogicalExpr, input: &LogicalPlan| {
+        while let LogicalExpr::Alias(alias) = expr {
+            expr = &alias.expr;
+        }
+        match expr {
+            LogicalExpr::Column(column) => from_input(input, column).unwrap_or(ColumnOrigin::Other),
+            _ => ColumnOrigin::Other,
+        }
+    };
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            scan_column_origin(&scan.source, scan.projected_schema.field(index).name())
+        }
+        LogicalPlan::Projection(projection) => {
+            from_expr(&projection.expr[index], &projection.input)
+        }
+        LogicalPlan::Distinct(Distinct::On(distinct)) => {
+            from_expr(&distinct.select_expr[index], &distinct.input)
+        }
+        LogicalPlan::Unnest(unnest) => {
+            let input_index = unnest.dependency_indices[index];
+            let unnested = unnest.struct_type_columns.contains(&input_index)
+                || unnest
+                    .list_type_columns
+                    .iter()
+                    .any(|(list_index, _)| *list_index == input_index);
+            if unnested {
+                ColumnOrigin::Other
+            } else {
+                column_origin(&unnest.input, input_index)
+            }
+        }
+        // These keep the columns of their inputs, and merge them by position.
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Subquery(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Union(_)
+        | LogicalPlan::RecursiveQuery(_) => plan
+            .inputs()
+            .into_iter()
+            .map(|input| column_origin(input, index))
+            .reduce(|left, right| {
+                if left == right {
+                    left
+                } else {
+                    ColumnOrigin::Mixed
+                }
+            })
+            .unwrap_or(ColumnOrigin::Other),
+        // These pass a column on under its qualified name, or compute it.
+        LogicalPlan::Join(_) | LogicalPlan::Aggregate(_) | LogicalPlan::Window(_) => {
+            let column = Column::from(plan.schema().qualified_field(index));
+            plan.inputs()
+                .into_iter()
+                .find_map(|input| from_input(input, &column))
+                .unwrap_or(ColumnOrigin::Other)
+        }
+        // Any other node may move columns in a way that is not known here.
+        _ => {
+            let reads_row_id = plan.inputs().into_iter().any(|input| {
+                (0..input.schema().fields().len())
+                    .any(|index| column_origin(input, index) != ColumnOrigin::Other)
+            });
+            if reads_row_id {
+                ColumnOrigin::Mixed
+            } else {
+                ColumnOrigin::Other
+            }
+        }
+    }
+}
+
+fn scan_column_origin(source: &Arc<dyn TableSource>, name: &str) -> ColumnOrigin {
+    if name != ROW_ID_FIELD_NAME {
+        return ColumnOrigin::Other;
+    }
+    let Ok(provider) = source_as_provider(source) else {
+        return ColumnOrigin::Mixed;
+    };
+    let table = if let Some(provider) = provider.downcast_ref::<PaimonTableProvider>() {
+        provider.table()
+    } else if let Some(provider) = provider.downcast_ref::<VectorSearchTableProvider>() {
+        provider.table()
+    } else if let Some(provider) = provider.downcast_ref::<FullTextSearchTableProvider>() {
+        provider.table()
+    } else if let Some(provider) = provider.downcast_ref::<HybridSearchTableProvider>() {
+        provider.table()
+    } else {
+        // Such a provider can read from a data-evolution table.
+        return ColumnOrigin::Mixed;
+    };
+    if table.schema().core_options().data_evolution_enabled() {
+        ColumnOrigin::RowId
+    } else {
+        ColumnOrigin::Other
     }
 }
 
