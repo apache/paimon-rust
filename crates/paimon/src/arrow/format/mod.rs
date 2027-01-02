@@ -81,6 +81,10 @@ pub(crate) struct FilePredicates {
 /// - Row range selection
 #[async_trait]
 pub(crate) trait FormatFileReader: Send + Sync {
+    /// A residual predicate runs after column alignment. This hint may guide
+    /// I/O reuse, but the decoder must still emit every physical row.
+    fn set_filter_after_merge(&mut self) {}
+
     /// Whether the decoder can prune fields inside ROW, ARRAY and MAP types.
     /// Other formats read complete top-level fields and let the caller project.
     fn supports_nested_projection(&self) -> bool {
