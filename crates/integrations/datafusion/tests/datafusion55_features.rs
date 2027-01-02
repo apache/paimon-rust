@@ -38,6 +38,7 @@ async fn strict_udfs_enable_outer_join_elimination_without_changing_variant_null
         "descriptor_to_string(path_to_descriptor(r.path))",
         "parse_json(r.json)",
         "try_parse_json(r.json)",
+        "schema_of_variant(parse_json(r.json))",
         "variant_get(parse_json(r.json), '$.a')",
         "try_variant_get(parse_json(r.json), '$.a')",
         "blob_view('test_db.metrics', 0, r.id)",

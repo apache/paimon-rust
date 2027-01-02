@@ -84,8 +84,8 @@ checks decoded rows. Floating-point predicates stay with DataFusion's row
 filter because Parquet bounds do not account for NaN ordering.
 
 The NULL-propagating `parse_json`, `try_parse_json`, `variant_get`,
-`try_variant_get`, `path_to_descriptor`, `descriptor_to_string`, and `blob_view`
-functions declare DataFusion's strict UDF metadata. This enables outer join
+`try_variant_get`, `schema_of_variant`, `path_to_descriptor`, `descriptor_to_string`,
+and `blob_view` functions declare DataFusion's strict UDF metadata. This enables outer join
 elimination when a filter rejects their NULL results. `is_variant_null` keeps
 its distinct SQL NULL behavior.
 
@@ -811,6 +811,7 @@ Supported functions:
 | `variant_get(v, path[, type])` | Extracts a path; missing paths return `NULL`; invalid casts return an error |
 | `try_variant_get(v, path[, type])` | Extracts a path; missing paths, invalid paths, and invalid casts return `NULL` |
 | `is_variant_null(v)` | Returns true for JSON `null` inside `VARIANT`; SQL `NULL` returns false |
+| `schema_of_variant(v)` | Returns the SQL type of each Variant value as a string |
 
 Path syntax supports the root path `$`, object access (`$.field`), quoted object access (`$["field"]` or `$['field']`), array indexes (`$[0]`), and nested combinations such as `$.items[0].price`.
 
@@ -834,6 +835,19 @@ Missing paths return SQL `NULL`. JSON `null` is represented as a non-SQL-null Va
 SELECT
     is_variant_null(parse_json('null')) AS json_null,
     is_variant_null(NULL) AS sql_null;
+```
+
+`schema_of_variant` returns `'VOID'` for JSON `null` and propagates SQL `NULL`.
+It combines the element types of each array into a single type.
+When merging objects, `schema_of_variant` matches field names case-sensitively,
+as Spark does with `spark.sql.caseSensitive=true`. Fields that differ only in
+case remain distinct. For example, `[{"id":1},{"ID":2}]` produces
+`ARRAY<OBJECT<ID: BIGINT, id: BIGINT>>`.
+
+```sql
+SELECT schema_of_variant(parse_json('{"items":[1,null]}')); -- OBJECT<items: ARRAY<BIGINT>>
+SELECT schema_of_variant(parse_json('null'));               -- VOID
+SELECT schema_of_variant(NULL);                             -- NULL
 ```
 
 ### JSON Text Functions
@@ -917,7 +931,7 @@ non-shredded `VARIANT` files continue to read normally.
 
 Current limitations:
 
-- `schema_of_variant`, `schema_of_variant_agg`, `to_variant_object`, `variant_explode`, and `variant_explode_outer` are not implemented yet.
+- `schema_of_variant_agg`, `to_variant_object`, `variant_explode`, and `variant_explode_outer` are not implemented yet.
 - `variant_get` currently casts to scalar types and `VARIANT`. It does not yet cast directly to `ARRAY`, `MAP`, or `STRUCT`.
 - Simple `variant_get` and `try_variant_get` expressions over a `VARIANT` column, a literal path, and a scalar literal type can be pushed into scans as Variant extraction fields for projections and filters. Predicate translation through `variant_get` is still not applied to Paimon/Parquet statistics; DataFusion evaluates those filters after reading the extracted field.
 
