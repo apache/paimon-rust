@@ -37,6 +37,11 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
 
+if __package__:
+    from .python_release_version import build_version, project_config
+else:
+    from python_release_version import build_version, project_config
+
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_DIR = ROOT / "bindings/python"
 LEGAL_FILES = ("LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.html")
@@ -201,7 +206,7 @@ def verify_license_report(content: bytes, target: str, description: str) -> None
         require(marker in content, f"{description} is missing {marker!r}")
 
 
-def parse_metadata(content: bytes, description: str) -> Message:
+def parse_metadata(content: bytes, description: str, *, legacy: bool = False) -> Message:
     try:
         metadata = BytesParser(policy=policy.default).parsebytes(content)
     except Exception as error:
@@ -211,60 +216,51 @@ def parse_metadata(content: bytes, description: str) -> Message:
         f"{description} must use Metadata-Version 2.4",
     )
     require(
-        metadata.get("Name") == "pypaimon-rust",
+        metadata.get("Name") == "pypaimon",
         f"{description} has an invalid package name",
     )
     require(bool(metadata.get("Version")), f"{description} has no version")
+    requires_python = metadata.get("Requires-Python", "").replace(" ", "")
+    expected = {">=3.6", "<3.10"} if legacy else {">=3.10", "<4"}
+    require(set(requires_python.split(",")) == expected, f"invalid Requires-Python: {requires_python}")
+    dependencies = metadata.get_all("Requires-Dist", [])
+    require(any(value.startswith("pyarrow") for value in dependencies), "missing SDK dependencies")
     require(
-        metadata.get("License-Expression") == "Apache-2.0",
+        not any(re.match(r"pypaimon[-_.](rust|bindings[-_.]dev)\b", value, re.I)
+                for value in dependencies),
+        "PyPaimon must not depend on a separate Rust distribution",
+    )
+    require(
+        legacy or metadata.get("License-Expression") == "Apache-2.0",
         f"{description} has an invalid License-Expression",
     )
     license_files = metadata.get_all("License-File", [])
     require(
-        sorted(license_files) == sorted(LEGAL_FILES),
+        sorted(license_files) == sorted(LEGAL_FILES[:2] if legacy else LEGAL_FILES),
         f"{description} has invalid License-File entries: {license_files}",
     )
     return metadata
 
 
-def workspace_version() -> str:
-    with (ROOT / "Cargo.toml").open("rb") as source:
-        return str(tomllib.load(source)["workspace"]["package"]["version"])
+def expected_sdist_pyproject(version: str) -> dict:
+    config = project_config(ROOT, version, legacy=False)
+    config["tool"]["maturin"]["manifest-path"] = "bindings/python/Cargo.toml"
+    return config
 
 
-def release_pyproject(source: str, version: str, base_version: str) -> str:
-    if version == base_version:
-        return source
-    dynamic_version = 'dynamic = ["version"]\n'
-    fixed_version = f'version = "{version}"\n'
-    dynamic_count = source.count(dynamic_version)
-    fixed_count = source.count(fixed_version)
-    if dynamic_count == 1 and fixed_count == 0:
-        return source.replace(dynamic_version, fixed_version, 1)
-    require(
-        dynamic_count == 0 and fixed_count == 1,
-        "unexpected Python release version setting",
-    )
-    return source
-
-
-def expected_sdist_pyproject(version: str) -> bytes:
-    source = (PYTHON_DIR / "pyproject.toml").read_text(encoding="utf-8")
-    source = release_pyproject(source, version, workspace_version())
-    python_source = 'python-source = "python"\n'
-    dependency_groups = "\n[dependency-groups]\n"
-    require(source.count(python_source) == 1, "unexpected python-source setting")
-    require(
-        source.count(dependency_groups) == 1,
-        "unexpected dependency-groups section",
-    )
-    source = source.replace(python_source, "", 1)
-    rewrite = (
-        'manifest-path = "bindings/python/Cargo.toml"\n'
-        + python_source
-        + dependency_groups
-    )
-    return source.replace(dependency_groups, rewrite, 1).encode()
+def verify_sdk(names: list[str], prefix: str, version: str, provenance: bytes) -> None:
+    files = {path[len(prefix):] for path in names if path.startswith(prefix)}
+    require(not any(path.startswith("pypaimon/tests/") for path in files), "tests in SDK")
+    require(re.fullmatch(rb"python-" + re.escape(version.encode()) + rb"-[0-9a-f]{40}\n?", provenance),
+            "wrong or missing PyPaimon build provenance")
+    sdk = ROOT / "paimon-python"
+    required = {
+        file.relative_to(sdk).as_posix()
+        for file in (sdk / "pypaimon").rglob("*.py")
+        if file.relative_to(sdk).parts[1] != "tests"
+    }
+    missing = required - files
+    require(not missing, f"missing PyPaimon modules: {sorted(missing)[:5]}")
 
 
 def target_from_wheel_name(path: Path) -> str:
@@ -337,11 +333,14 @@ def is_native_library(name: str) -> bool:
 
 
 def verify_wheel(path: Path) -> tuple[str, str]:
-    target = target_from_wheel_name(path)
+    legacy = path.name.endswith("-py3-none-any.whl")
+    target = "legacy" if legacy else target_from_wheel_name(path)
+    if not legacy:
+        require("-cp310-abi3-" in path.name, "expected a Python 3.10 ABI3 wheel")
     expected_dir = PYTHON_DIR / "licenses" / target
     if not expected_dir.is_dir():
         expected_dir = PYTHON_DIR
-    filename_prefix = "pypaimon_rust-"
+    filename_prefix = "pypaimon-"
     filename_head = path.name.removesuffix(".whl").rsplit("-", 3)[0]
     require(
         filename_head.startswith(filename_prefix),
@@ -382,7 +381,7 @@ def verify_wheel(path: Path) -> tuple[str, str]:
             len(metadata_members) == 1, f"wheel must contain one METADATA: {path.name}"
         )
         metadata_member = metadata_members[0]
-        metadata = parse_metadata(archive.read(metadata_member), metadata_member)
+        metadata = parse_metadata(archive.read(metadata_member), metadata_member, legacy=legacy)
         version = str(metadata["Version"])
         require(
             version == filename_version,
@@ -390,19 +389,31 @@ def verify_wheel(path: Path) -> tuple[str, str]:
         )
         dist_info = PurePosixPath(metadata_member).parent
 
+        verify_sdk(names, "", version, archive.read("pypaimon/_full_version"))
+        entry_points = archive.read(f"{dist_info}/entry_points.txt").replace(b" ", b"")
+        require(b"paimon=pypaimon.cli:main" in entry_points, "missing paimon CLI")
         wheel_members = [name for name in names if name == f"{dist_info}/WHEEL"]
         require(len(wheel_members) == 1, f"wheel metadata is incomplete: {path.name}")
         wheel_metadata = BytesParser(policy=policy.default).parsebytes(
             archive.read(wheel_members[0])
         )
         require(
-            wheel_metadata.get("Root-Is-Purelib", "").lower() == "false",
-            f"wheel is incorrectly marked pure: {path.name}",
+            wheel_metadata.get("Root-Is-Purelib", "").lower() == ("true" if legacy else "false"),
+            f"wrong wheel purity: {path.name}",
         )
         record_member = f"{dist_info}/RECORD"
         require(record_member in names, f"wheel has no RECORD: {path.name}")
         verify_record(archive, names, record_member, path.name)
 
+        if legacy:
+            for filename in ("LICENSE", "NOTICE"):
+                expected = (ROOT / "paimon-python" / filename).read_bytes()
+                require(archive.read(f"{dist_info}/licenses/{filename}") == expected,
+                        f"invalid legacy {filename}")
+            require(not any(is_native_library(name) or name.startswith("pypaimon_rust/")
+                            for name in names), "legacy wheel contains native code")
+            return target, version
+        require("pypaimon_rust/__init__.py" in names, "missing Python binding package")
         license_report = None
         for license_file in metadata.get_all("License-File", []):
             relative = normalized_relative_path(license_file, "License-File entry")
@@ -472,8 +483,8 @@ def verify_wheel(path: Path) -> tuple[str, str]:
                 else b"OpenSSL 1.1.1w"
             )
             openssl_libraries = (
-                (r"pypaimon_rust\.libs/libcrypto-[^/]+\.so\.1\.1", openssl_version),
-                (r"pypaimon_rust\.libs/libssl-[^/]+\.so\.1\.1", None),
+                (r"pypaimon(?:_rust)?\.libs/libcrypto-[^/]+\.so\.1\.1", openssl_version),
+                (r"pypaimon(?:_rust)?\.libs/libssl-[^/]+\.so\.1\.1", None),
             )
             for pattern, version_marker in openssl_libraries:
                 matches = [
@@ -542,9 +553,12 @@ def verify_sdist(path: Path) -> str:
 
         metadata = parse_metadata(read_member(f"{root}/PKG-INFO"), f"{root}/PKG-INFO")
         version = str(metadata["Version"])
-        require(root == f"pypaimon_rust-{version}", f"invalid sdist root: {root}")
+        verify_sdk(names, f"{root}/python/", version,
+                   read_member(f"{root}/python/pypaimon/_full_version"))
+        read_member(f"{root}/python/pypaimon_rust/__init__.py")
+        require(root == f"pypaimon-{version}", f"invalid sdist root: {root}")
         require(
-            path.name == f"pypaimon_rust-{version}.tar.gz",
+            path.name == f"pypaimon-{version}.tar.gz",
             f"invalid sdist filename: {path.name}",
         )
         for license_file in metadata.get_all("License-File", []):
@@ -566,7 +580,7 @@ def verify_sdist(path: Path) -> str:
             "sdist Cargo.lock differs from source",
         )
         require(
-            read_member(f"{root}/pyproject.toml") == expected_sdist_pyproject(version),
+            tomllib.loads(read_member(f"{root}/pyproject.toml").decode()) == expected_sdist_pyproject(version),
             "sdist pyproject.toml has an unexpected rewrite",
         )
         target_reports = [
@@ -605,6 +619,7 @@ def collect_artifacts(inputs: list[str]) -> list[Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", help="Require artifacts to match this Rust release tag")
     parser.add_argument("artifacts", nargs="*", help="artifact files or directories")
     parser.add_argument(
         "--allow-partial",
@@ -631,9 +646,12 @@ def main() -> int:
                 print(f"verified {artifact.name} (sdist)")
 
         require(len(versions) == 1, f"artifact versions differ: {sorted(versions)}")
+        if args.tag:
+            expected = build_version(ROOT, args.tag)
+            require(versions == {expected}, f"expected PyPaimon {expected}, found {versions}")
         require(sdist_count <= 1, f"expected at most one sdist, found {sdist_count}")
         if not args.allow_partial:
-            missing = sorted(TARGETS - targets.keys())
+            missing = sorted((TARGETS | {"legacy"}) - targets.keys())
             require(not missing, f"missing wheel targets: {missing}")
             require(sdist_count == 1, f"expected one sdist, found {sdist_count}")
         print(f"verified {len(artifacts)} Python release artifacts")
@@ -643,7 +661,7 @@ def main() -> int:
         OSError,
         VerificationError,
         tarfile.TarError,
-        tomllib.TOMLDecodeError,
+        ValueError,
         zipfile.BadZipFile,
     ) as error:
         print(f"Python release verification failed: {error}", file=sys.stderr)

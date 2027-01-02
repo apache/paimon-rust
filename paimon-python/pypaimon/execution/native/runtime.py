@@ -44,11 +44,11 @@ def propagate_fork_safety_error(error):
 
 def require_native_runtime():
     if not native_runtime_available():
-        unsupported_native('pypaimon-rust is unavailable')
+        unsupported_native('the bundled PyPaimon Rust extension is unavailable')
 
 
 def native_runtime_available() -> bool:
-    """Whether the optional companion Rust extension is installed.
+    """Whether the bundled Rust extension can be imported.
 
     Native paths require this release's APIs.
     """

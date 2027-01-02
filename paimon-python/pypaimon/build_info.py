@@ -28,7 +28,7 @@ def _repository_root():
     python_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     parent = os.path.dirname(python_root)
     if os.path.basename(python_root) == "paimon-python" and os.path.exists(
-            os.path.join(parent, "pom.xml")):
+            os.path.join(parent, "Cargo.toml")):
         return parent
     return python_root
 

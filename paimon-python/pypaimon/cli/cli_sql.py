@@ -18,7 +18,7 @@
 """
 SQL commands for Paimon CLI.
 
-This module provides SQL query capability via pypaimon-rust + DataFusion.
+This module provides SQL query capability via PyPaimon + DataFusion.
 """
 
 import os
@@ -36,7 +36,7 @@ _PAIMON_BANNER = r"""
  / ____/ /_/ / / / / / / / /_/ / / / /
 /_/    \__,_/_/_/ /_/ /_/\____/_/ /_/
 
-  Powered by pypaimon-rust + DataFusion
+  Powered by PyPaimon + DataFusion
   Type 'help' for usage, 'exit' to quit.
 """
 
@@ -332,7 +332,7 @@ def add_sql_subcommand(subparsers):
     """
     sql_parser = subparsers.add_parser(
         'sql',
-        help='Execute SQL queries on Paimon tables (requires pypaimon-rust)'
+        help='Execute SQL queries on Paimon tables (requires the native PyPaimon wheel)'
     )
     sql_parser.add_argument(
         'query',

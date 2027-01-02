@@ -20,13 +20,15 @@ build-backend = "maturin"
 requires = ["maturin>=1.9.4,<2.0"]
 
 [project]
-name = "pypaimon-rust"
+# Local binding tests only. Release builds use paimon-python's project metadata.
+name = "pypaimon-bindings-dev"
 readme = "project-description.md"
 requires-python = ">=3.10,<4"
 dynamic = ["version"]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE", "THIRD-PARTY-LICENSES.html"]
 classifiers = [
+    "Private :: Do Not Upload",
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",

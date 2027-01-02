@@ -15,13 +15,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Publish the paimon Python binding to PyPI.
+# Publish one PyPaimon distribution, including the native runtime on Python 3.10+.
 # Trigger: release tag push or manual dispatch.
 # Pre-release tags (containing '-') publish to TestPyPI; release tags publish to PyPI.
 #
-# Token auth: add secrets PYPI_API_TOKEN / TEST_PYPI_API_TOKEN for publishing.
+# Token auth: add secrets PYPAIMON_PYPI_API_TOKEN / TEST_PYPAIMON_PYPI_API_TOKEN for publishing.
 
-name: Release Python Binding
+name: Release PyPaimon
 
 on:
   push:
@@ -31,7 +31,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, for example v0.3.0-rc2
+        description: Release tag, for example v2.2.0-rc1
         required: true
         type: string
 
@@ -57,12 +57,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Set Python release version
-        shell: bash
-        run: >
-          python3 scripts/python_release_version.py
-          --tag "${RELEASE_TAG}"
-          --pyproject bindings/python/pyproject.toml
+      - name: Stage the SDK and build the Python 3.6-3.9 wheel
+        run: |
+          python -m pip install tomli-w==1.2.0 build
+          python scripts/python_release_version.py --tag "$RELEASE_TAG" --output target/pypaimon
+          python scripts/python_release_version.py --tag "$RELEASE_TAG" --legacy --output target/legacy
+          python -m build --wheel --outdir target/pypaimon/bindings/python/dist target/legacy
 
       - name: Verify Cargo lockfile
         run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
@@ -70,18 +70,21 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: v1.14.1
-          working-directory: bindings/python
+          working-directory: target/pypaimon/bindings/python
           command: sdist
           args: -o dist
 
-      - name: Verify sdist
-        run: python scripts/verify_python_wheels.py --allow-partial bindings/python/dist
+      - name: Verify source distribution and legacy wheel
+        shell: bash
+        run: python scripts/verify_python_wheels.py --tag "$RELEASE_TAG" --allow-partial target/pypaimon/bindings/python/dist
 
-      - name: Upload sdist
+      - name: Upload source distribution and legacy wheel
         uses: actions/upload-artifact@v7
         with:
           name: wheels-sdist
-          path: bindings/python/dist/*.tar.gz
+          path: |
+            target/pypaimon/bindings/python/dist/*.tar.gz
+            target/pypaimon/bindings/python/dist/*.whl
 
   wheels:
     runs-on: ${{ matrix.os }}
@@ -124,17 +127,13 @@ jobs:
         if: matrix.os == 'macos-15-intel'
         run: cargo install cargo-about --version 0.9.1 --locked --features cli
 
-      - name: Set Python release version
-        shell: bash
-        run: >
-          python3 scripts/python_release_version.py
-          --tag "${RELEASE_TAG}"
-          --pyproject bindings/python/pyproject.toml
-
       - name: Generate wheel legal files
+        shell: bash
         run: |
           cargo fetch --locked
           python3 scripts/release_licenses.py --stage-python ${{ matrix.rust_target }}
+          python -m pip install tomli-w==1.2.0
+          python scripts/python_release_version.py --tag "$RELEASE_TAG" --output target/pypaimon
 
       - name: Install host libclang for Vortex bindgen
         if: runner.os == 'Linux'
@@ -148,7 +147,7 @@ jobs:
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: v1.14.1
-          working-directory: bindings/python
+          working-directory: target/pypaimon/bindings/python
           target: ${{ matrix.target }}
           command: build
           args: --release --locked -o dist
@@ -219,13 +218,14 @@ jobs:
             fi
 
       - name: Verify wheel
-        run: python scripts/verify_python_wheels.py --allow-partial bindings/python/dist
+        shell: bash
+        run: python scripts/verify_python_wheels.py --tag "$RELEASE_TAG" --allow-partial target/pypaimon/bindings/python/dist
 
       - name: Upload wheels
         uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.rust_target }}
-          path: bindings/python/dist/*.whl
+          path: target/pypaimon/bindings/python/dist/*.whl
 
   release:
     name: Publish to PyPI
@@ -261,21 +261,19 @@ jobs:
           path: bindings/python/dist
 
       - name: Verify release artifacts
-        run: python scripts/verify_python_wheels.py bindings/python/dist
+        run: python scripts/verify_python_wheels.py --tag "$RELEASE_TAG" bindings/python/dist
 
       - name: Publish to TestPyPI
         if: contains(env.RELEASE_TAG, '-')
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
           packages-dir: bindings/python/dist
-          password: ${{ secrets.TEST_PYPI_API_TOKEN }}
+          password: ${{ secrets.TEST_PYPAIMON_PYPI_API_TOKEN }}
 
       - name: Publish to PyPI
         if: ${{ !contains(env.RELEASE_TAG, '-') }}
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          skip-existing: true
           packages-dir: bindings/python/dist
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          password: ${{ secrets.PYPAIMON_PYPI_API_TOKEN }}
