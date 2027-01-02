@@ -108,6 +108,10 @@ pub(crate) const PATH_OPTION: &str = "path";
 const MANIFEST_COMPRESSION_OPTION: &str = "manifest.compression";
 const MANIFEST_TARGET_FILE_SIZE_OPTION: &str = "manifest.target-file-size";
 const MANIFEST_TARGET_SIZE_OPTION: &str = "manifest.target-size";
+const MANIFEST_MERGE_MIN_COUNT_OPTION: &str = "manifest.merge-min-count";
+const MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE_OPTION: &str =
+    "manifest.full-compaction-threshold-size";
+const MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION: &str = "manifest.merge.skip-on-write-only";
 const MANIFEST_SIDECAR_ENABLED_OPTION: &str = "manifest.sidecar.enabled";
 const MANIFEST_SORT_ENABLED_OPTION: &str = "manifest-sort.enabled";
 const SCAN_MANIFEST_PARALLELISM_OPTION: &str = "scan.manifest.parallelism";
@@ -204,6 +208,9 @@ const DEFAULT_SOURCE_SPLIT_TARGET_SIZE: i64 = 128 * 1024 * 1024;
 const DEFAULT_SOURCE_SPLIT_OPEN_FILE_COST: i64 = 4 * 1024 * 1024;
 const DEFAULT_MANIFEST_COMPRESSION: &str = "zstd";
 const DEFAULT_MANIFEST_TARGET_FILE_SIZE: i64 = 8 * 1024 * 1024;
+const DEFAULT_MANIFEST_MERGE_MIN_COUNT: usize = 30;
+const DEFAULT_MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE: i64 = 16 * 1024 * 1024;
+const DEFAULT_MANIFEST_MERGE_SKIP_ON_WRITE_ONLY: bool = true;
 const DEFAULT_PARTITION_DEFAULT_NAME: &str = "__DEFAULT_PARTITION__";
 const DEFAULT_CHANGELOG_FILE_PREFIX: &str = "changelog-";
 const DEFAULT_TARGET_FILE_SIZE: i64 = 256 * 1024 * 1024;
@@ -1775,19 +1782,44 @@ impl<'a> CoreOptions<'a> {
             MANIFEST_TARGET_SIZE_OPTION
         };
         self.non_negative_size(size_key, DEFAULT_MANIFEST_TARGET_FILE_SIZE)?;
+        if let Some(raw) = self.options.get(MANIFEST_MERGE_MIN_COUNT_OPTION) {
+            if raw.parse::<usize>().is_err() {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "Invalid value for {MANIFEST_MERGE_MIN_COUNT_OPTION}: {raw} (must be a non-negative integer)"
+                    ),
+                });
+            }
+        }
+        if let Some(raw) = self
+            .options
+            .get(MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE_OPTION)
+        {
+            let valid = parse_memory_size(raw).is_some_and(|value| value > 0);
+            if !valid {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "Invalid value for {MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE_OPTION}: {raw} (must be a positive memory size)"
+                    ),
+                });
+            }
+        }
+        self.write_only()?;
+        self.scan_manifest_parallelism()?;
         for key in [
             COMMIT_MAX_RETRIES_OPTION,
             COMMIT_TIMEOUT_OPTION,
             COMMIT_MIN_RETRY_WAIT_OPTION,
             COMMIT_MAX_RETRY_WAIT_OPTION,
             DATA_EVOLUTION_ENABLED_OPTION,
+            MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION,
         ] {
             let Some(value) = self.options.get(key) else {
                 continue;
             };
             let valid = match key {
                 COMMIT_MAX_RETRIES_OPTION => value.parse::<u32>().is_ok(),
-                DATA_EVOLUTION_ENABLED_OPTION => {
+                DATA_EVOLUTION_ENABLED_OPTION | MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION => {
                     value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false")
                 }
                 _ => parse_duration_millis(value).is_some(),
@@ -1932,6 +1964,41 @@ impl<'a> CoreOptions<'a> {
             .unwrap_or(DEFAULT_MANIFEST_TARGET_FILE_SIZE)
     }
 
+    /// Minimum number of trailing small manifest files required to trigger minor compaction.
+    ///
+    /// Matches Java Paimon's `manifest.merge-min-count` (default: 30; 0 is allowed).
+    pub fn manifest_merge_min_count(&self) -> usize {
+        self.options
+            .get(MANIFEST_MERGE_MIN_COUNT_OPTION)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MANIFEST_MERGE_MIN_COUNT)
+    }
+
+    /// Delta manifest size threshold for triggering full manifest compaction.
+    ///
+    /// Matches Java Paimon's `manifest.full-compaction-threshold-size` (default: 16 MiB).
+    pub fn manifest_full_compaction_threshold_size(&self) -> i64 {
+        self.options
+            .get(MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE_OPTION)
+            .and_then(|v| parse_memory_size(v))
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE)
+    }
+
+    /// Whether to skip automatic manifest merging during commit when `write-only` is true.
+    ///
+    /// Defaults to `true` in `paimon-rust` so `write-only = true` skips automatic
+    /// manifest compaction by default. Setting it to `false` lets `write-only = true`
+    /// clients merge manifests without enabling data compaction; setting it to `true`
+    /// skips merging only on `write-only = true` tables.
+    /// Explicit `TableCommit::compact_manifest()` is unaffected by both settings.
+    pub fn manifest_merge_skip_on_write_only(&self) -> bool {
+        self.options
+            .get(MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION)
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(DEFAULT_MANIFEST_MERGE_SKIP_ON_WRITE_ONLY)
+    }
+
     /// Whether manifest block sidecars are read and written.
     ///
     /// An explicit `manifest.sidecar.enabled` value wins. When it is absent,
@@ -1994,8 +2061,10 @@ impl<'a> CoreOptions<'a> {
             .unwrap_or(DEFAULT_TARGET_FILE_SIZE)
     }
 
-    /// Skip automatic compaction and declared global-index maintenance after
-    /// a data commit. Defaults to false.
+    /// Skip automatic data compaction, automatic manifest compaction during
+    /// commits (unless `manifest.merge.skip-on-write-only = false`), and
+    /// declared global-index maintenance. Defaults to false.
+    /// Explicit `TableCommit::compact_manifest()` is not affected.
     /// `write.compaction-skip` is the legacy alias; `write-only` takes precedence.
     pub fn write_only(&self) -> crate::Result<bool> {
         match self

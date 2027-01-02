@@ -206,7 +206,7 @@ impl TableCommit {
                 // One atomic attempt: a definite CAS conflict requires a fresh
                 // coverage plan, rather than rebasing overlapping index files.
                 match commit
-                    .try_commit_once(resolved, &latest, written.id(), lease)
+                    .try_commit_once(resolved, &latest, None, written.id(), lease)
                     .await?
                 {
                     CommitAttemptResult::Success(_) => return Ok(()),
