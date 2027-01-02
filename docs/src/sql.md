@@ -4325,6 +4325,27 @@ Columns:
 | `operation` | STRING | Logical operation recorded by the writer, such as `WRITE` or `MERGE`. NULL when absent. |
 | `writer_version` | STRING | Engine version recorded by the writer. NULL when absent. |
 
+### $statistics
+
+Read the persisted table statistics referenced by the selected snapshot. A
+snapshot can inherit statistics collected for an earlier snapshot. The IDs in
+the result identify the analyzed data. An empty table or a snapshot without a
+statistics reference returns no rows. As in Java 2.1, reading a referenced file
+fails if either merged metric is missing. Quote the mixed-case column names in SQL.
+
+```sql
+SELECT snapshot_id, schema_id, "mergedRecordCount", "mergedRecordSize", colstat
+FROM paimon.default.my_table$statistics;
+```
+
+| Column | Type | Description |
+|---|---|---|
+| `snapshot_id` | BIGINT | Snapshot analyzed |
+| `schema_id` | BIGINT | Schema used for the analysis |
+| `mergedRecordCount` | BIGINT | Record count after merging |
+| `mergedRecordSize` | BIGINT | Size of the merged records in bytes |
+| `colstat` | STRING | JSON object keyed by column name, with serialized min and max values |
+
 ### $consumers
 
 View the stored progress of streaming consumers:

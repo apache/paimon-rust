@@ -1770,16 +1770,7 @@ impl TableCommit {
             #[serde(rename = "schemaId")]
             schema_id: i64,
         }
-        let path = format!(
-            "{}/statistics/{name}",
-            self.table.location().trim_end_matches('/')
-        );
-        let bytes = self.table.file_io().new_input(&path)?.read().await?;
-        let statistics: StatisticsSchema =
-            serde_json::from_slice(&bytes).map_err(|error| crate::Error::DataInvalid {
-                message: format!("Invalid statistics metadata: {path}"),
-                source: Some(Box::new(error)),
-            })?;
+        let statistics: StatisticsSchema = self.table.read_statistics_file(name).await?;
         Ok((statistics.schema_id == schema_id).then(|| name.to_string()))
     }
 

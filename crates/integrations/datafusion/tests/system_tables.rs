@@ -116,6 +116,7 @@ async fn test_query_auth_system_tables_fail_closed() {
         "SELECT * FROM paimon.default.qa$file_indexes",
         "SELECT value FROM paimon.default.qa$options WHERE key = 's3.secret-key'",
         "SELECT * FROM paimon.default.qa$schemas",
+        "SELECT * FROM paimon.default.qa$statistics",
         "SELECT * FROM paimon.default.qa$partitions",
         "SELECT * FROM paimon.default.qa$partitions VERSION AS OF 9999",
         "SELECT * FROM paimon.default.qa$manifests",
@@ -857,6 +858,40 @@ async fn test_missing_base_table_for_system_table_errors() {
     assert!(
         msg.contains("does_not_exist") && msg.contains("$options"),
         "expected error to mention both base table and system name, got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn test_statistics_system_table() {
+    let (ctx, _, tmp) = create_context().await;
+    let table = tmp.path().join("default.db").join(FIXTURE_TABLE);
+    let path = table.join("snapshot/snapshot-2");
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snapshot["statistics"] = "stats-1".into();
+    std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    std::fs::create_dir_all(table.join("statistics")).unwrap();
+    std::fs::write(
+        table.join("statistics/stats-1"),
+        r#"{"snapshotId":1,"schemaId":0,"mergedRecordCount":10,"mergedRecordSize":1000,"colStats":{}}"#,
+    ).unwrap();
+
+    let sql = format!(
+        r#"SELECT colstat, "mergedRecordSize"
+           FROM paimon.default.{FIXTURE_TABLE}$statistics
+           WHERE snapshot_id = 1 AND "mergedRecordCount" > 5"#
+    );
+    let batches = run_sql(&ctx, &sql).await;
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(string_value(batches[0].column(0).as_ref(), 0), "{ }");
+    assert_eq!(
+        batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        1000
     );
 }
 

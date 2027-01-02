@@ -65,6 +65,7 @@ const TABLES: &[(&str, Builder)] = &[
     ("row_ranges", |table| metadata::build(table, "row_ranges")),
     ("schemas", |table| metadata::build(table, "schemas")),
     ("snapshots", |table| metadata::build(table, "snapshots")),
+    ("statistics", |table| metadata::build(table, "statistics")),
     ("table_indexes", |table| {
         metadata::build(table, "table_indexes")
     }),
@@ -89,6 +90,7 @@ const SYSTEM_TABLE_NAMES: &[&str] = &[
     "row_ranges",
     "schemas",
     "snapshots",
+    "statistics",
     "table_indexes",
     "tags",
 ];

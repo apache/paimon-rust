@@ -107,6 +107,51 @@ fn filter_uses_unprojected_system_columns_and_results_outlive_handles() {
 }
 
 #[test]
+fn statistics_read_uses_the_pinned_snapshot() {
+    let table = history();
+    let manager = table.snapshot_manager();
+    crate::runtime().block_on(async {
+        let mut snapshot = serde_json::to_value(manager.get_snapshot(1).await.unwrap()).unwrap();
+        snapshot["statistics"] = "stats-1".into();
+        let io = table.file_io();
+        io.new_output(&manager.snapshot_path(1))
+            .unwrap()
+            .write(serde_json::to_vec(&snapshot).unwrap().into())
+            .await
+            .unwrap();
+        let stats = br#"{"snapshotId":1,"schemaId":0,"mergedRecordCount":1,"mergedRecordSize":42,"colStats":{}}"#;
+        io.new_output(&format!("{}/statistics/stats-1", table.location()))
+            .unwrap()
+            .write(stats.as_slice().into())
+            .await
+            .unwrap();
+    });
+    unsafe {
+        let table = wrap_table(table);
+        let result = paimon_table_new_system_read(table, c"statistics".as_ptr(), &1);
+        paimon_table_free(table);
+        assert!(result.error.is_null(), "{}", error_message(result.error));
+        let read = result.read;
+        let columns = [c"mergedRecordSize".as_ptr(), ptr::null()];
+        assert!(paimon_system_read_with_projection(read, columns.as_ptr()).is_null());
+        let result = paimon_system_read_to_arrow(read);
+        paimon_system_read_free(read);
+        assert!(result.error.is_null(), "{}", error_message(result.error));
+        let batch = one_batch(result.reader);
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            42
+        );
+    }
+}
+
+#[test]
 fn snapshots_filter_on_unprojected_operation() {
     unsafe {
         let table = wrap_table(history());

@@ -496,7 +496,7 @@ paimon_error *attach_host_pool(paimon_read_builder *builder, void *ref) {
 ## Reading a System Table
 
 Open a system table on an existing table handle using its suffix, such as
-`snapshots`, `files` or `file_indexes`. The following function returns a reader
+`snapshots`, `statistics`, `files` or `file_indexes`. The following function returns a reader
 for the commit kind and row count of snapshot 1. The filter uses a column
 that is absent from the output.
 

@@ -41,6 +41,7 @@ mod row_ranges;
 mod row_string_cast;
 mod schemas;
 mod snapshots;
+mod statistics;
 mod table_indexes;
 mod tags;
 
@@ -61,6 +62,7 @@ const NAMES: &[&str] = &[
     "row_ranges",
     "schemas",
     "snapshots",
+    "statistics",
     "table_indexes",
     "tags",
 ];
@@ -252,6 +254,7 @@ impl SystemRead {
             "snapshots" => {
                 snapshots::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
+            "statistics" => statistics::read(&self.table).await?,
             "table_indexes" => {
                 table_indexes::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
@@ -357,6 +360,7 @@ fn schema_for_name(name: &str) -> Result<SchemaRef> {
         "row_ranges" => row_ranges::schema(),
         "schemas" => schemas::schemas_schema(),
         "snapshots" => snapshots::snapshots_schema(),
+        "statistics" => statistics::schema(),
         "table_indexes" => table_indexes::table_indexes_schema(),
         "tags" => tags::tags_schema(),
         _ => {
