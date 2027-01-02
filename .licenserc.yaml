@@ -26,6 +26,8 @@ header:
     - "Cargo.lock"
     - ".gitattributes"
     - ".github/PULL_REQUEST_TEMPLATE.md"
+    - "paimon-python/pypaimon/tests/resources/btree/expected.json"
+    - "paimon-python/pypaimon/tests/resources/calendar_extract_java.jsonl"
     - "crates/paimon/tests/**/*.json"
     - "crates/paimon/testdata/**"
     - "bindings/go/tests/testdata/**"

@@ -30,7 +30,7 @@ parser.add_argument('--paimon-repo', required=True, type=Path)
 parser.add_argument('--generate', action='store_true')
 parser.add_argument('--check-rust-output', type=Path)
 args = parser.parse_args()
-sys.path.insert(0, str(args.paimon_repo / 'paimon-python'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'paimon-python'))
 
 import pyarrow as pa
 from pypaimon.data.generic_variant import GenericVariant
