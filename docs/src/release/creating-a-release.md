@@ -19,7 +19,7 @@ under the License.
 
 # Creating a Release
 
-This guide describes how to create a release of Apache Paimon Rust, including the Rust crates, Python binding, and Go binding. It follows the [ASF Release Policy](https://www.apache.org/legal/release-policy.html) and [Release Distribution Policy](https://infra.apache.org/release-distribution.html).
+This guide describes how to create a release of Apache Paimon Rust, including the Rust crates, PyPaimon, and Go binding. It follows the [ASF Release Policy](https://www.apache.org/legal/release-policy.html) and [Release Distribution Policy](https://infra.apache.org/release-distribution.html).
 
 ## Overview
 
@@ -42,8 +42,19 @@ When a version tag is pushed, GitHub Actions automatically publishes the languag
 | Component        | Root Tag Pattern     | Published To                    | Release-candidate Behavior                                 |
 |------------------|----------------------|---------------------------------|------------------------------------------------------------|
 | Rust crates      | `vX.Y.Z[-rcN]`       | crates.io                       | Validates packages and performs a dry run only             |
-| Python binding   | `vX.Y.Z[-rcN]`       | PyPI / TestPyPI                 | Publishes the corresponding PEP 440 RC version to TestPyPI |
+| PyPaimon   | `vX.Y.Z[-rcN]`       | PyPI / TestPyPI                 | Publishes the corresponding PEP 440 RC version to TestPyPI |
 | Go binding       | `vX.Y.Z[-rcN]`       | Go module tag and GitHub Release | Creates `bindings/go/vX.Y.Z-rcN` as a GitHub pre-release   |
+
+Starting with 2.2.0, the signed Rust source archive includes `paimon-python/`
+and `bindings/python/`. Review and vote on these together. Use the matching
+Paimon version in the workspace before tagging. The release workflow derives
+the PyPaimon version from the tag and checks it against `Cargo.toml`.
+
+Only `pypaimon` is uploaded to PyPI. The release contains one source
+distribution, a pure Python wheel for 3.6–3.9, and native wheels for 3.10+
+on all five supported targets. Configure the two PyPI tokens below for
+the `pypaimon` project in this repository. TestPyPI receives release
+candidates, and PyPI receives the final release after the vote.
 
 The Release Manager's primary responsibility is managing the **source release** (tarball + signature) and coordinating the community vote. Language artifact publishing is handled by CI once the final tag is pushed.
 
@@ -141,8 +152,8 @@ Before your first release, complete the following setup.
 Ensure the following repository secrets are configured:
 
 - `CARGO_REGISTRY_TOKEN` — for crates.io publishing
-- `PYPI_API_TOKEN` — for PyPI publishing
-- `TEST_PYPI_API_TOKEN` — for TestPyPI publishing
+- `PYPAIMON_PYPI_API_TOKEN` — for PyPI publishing
+- `TEST_PYPAIMON_PYPI_API_TOKEN` — for TestPyPI publishing
 
 ### Clone into a fresh workspace
 
@@ -156,13 +167,20 @@ cd paimon-rust
 ### Set up environment variables
 
 ```bash
-RELEASE_VERSION="0.1.0"
-SHORT_RELEASE_VERSION="0.1"
-NEXT_VERSION="0.2.0"
+RELEASE_VERSION="2.2.0"
+SHORT_RELEASE_VERSION="2.2"
+NEXT_VERSION="2.3.0"
 RELEASE_TAG="v${RELEASE_VERSION}"
 RC_NUM="1"
 RC_TAG="v${RELEASE_VERSION}-rc${RC_NUM}"
 ```
+
+Check that the workspace version matches `RELEASE_VERSION` before cutting the
+branch. For the first unified release, use `scripts/bump-version.sh` with the
+current workspace version and `2.2.0` to update the Rust release metadata.
+When moving `main` to the next development series, update
+`paimon-python/pypaimon/_version.py` to the matching development version
+(for example, `2.3.dev`). Tagged builds always use the release tag.
 
 ### Generate dependencies list
 
@@ -239,7 +257,7 @@ git push origin ${RC_TAG}
 After pushing, verify in [GitHub Actions](https://github.com/apache/paimon-rust/actions) that all release workflows succeed:
 
 - **Release Rust** — dry-run check for RC tags
-- **Release Python Binding** — publishes to TestPyPI
+- **Release PyPaimon** — publishes to TestPyPI
 - **Release Go Binding** — builds embedded libraries for all platforms, creates `bindings/go/${RC_TAG}` tag
 
 ### Create source release artifacts
@@ -353,7 +371,7 @@ svn mv -m "Release paimon-rust ${RELEASE_VERSION}" \
 ### Verify published artifacts
 
 - **Rust:** [crates.io/crates/paimon](https://crates.io/crates/paimon) shows version `${RELEASE_VERSION}`
-- **Python:** [PyPI — pypaimon-rust](https://pypi.org/project/pypaimon-rust/) shows version `${RELEASE_VERSION}`
+- **Python:** [PyPI — pypaimon](https://pypi.org/project/pypaimon/) shows version `${RELEASE_VERSION}`
 - **Go:** `go list -m github.com/apache/paimon-rust/bindings/go@v${RELEASE_VERSION}` resolves
 
 ### Create GitHub Release
@@ -388,7 +406,7 @@ The Apache Paimon community is pleased to announce the release of
 Apache Paimon Rust ${RELEASE_VERSION}.
 
 Rust:   cargo add paimon
-Python: pip install pypaimon-rust
+Python: pip install pypaimon
 Go:     go get github.com/apache/paimon-rust/bindings/go@v${RELEASE_VERSION}
 
 Release notes:

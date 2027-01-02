@@ -19,7 +19,7 @@ under the License.
 
 # Verifying a Release Candidate
 
-This document describes how to verify a release candidate (RC) of **Apache Paimon Rust** (Rust crates, Python binding, Go binding) from the [paimon-rust](https://github.com/apache/paimon-rust) repository. It is intended for anyone participating in the release vote (binding or non-binding) and is based on [ASF Release Policy](https://www.apache.org/legal/release-policy.html), adapted for the paimon-rust source distribution and tooling.
+This document describes how to verify a release candidate (RC) of **Apache Paimon Rust** (Rust crates, PyPaimon, Go binding) from the [paimon-rust](https://github.com/apache/paimon-rust) repository. It is intended for anyone participating in the release vote (binding or non-binding) and is based on [ASF Release Policy](https://www.apache.org/legal/release-policy.html), adapted for the paimon-rust source distribution and tooling.
 
 ## Validating Distributions
 
@@ -92,7 +92,22 @@ Build the workspace:
 cargo build --locked --workspace --release
 ```
 
-For Python binding, see `bindings/python/`. For Go binding, see `bindings/go/`.
+For PyPaimon, inspect `paimon-python/` and `bindings/python/` in the source archive. For Go binding, see `bindings/go/`.
+
+To build PyPaimon from the signed source archive, use Python 3.11+ and run
+the following from the extracted repository root.
+
+```bash
+python -m pip install tomli-w 'maturin>=1.9.4,<2'
+python scripts/python_release_version.py --tag "v${RELEASE_VERSION}-rc${RC_NUM}" --output target/pypaimon
+maturin build --locked --release -m target/pypaimon/bindings/python/Cargo.toml --out wheels
+```
+
+The signed archive contains the complete Cargo workspace. The smaller PyPI
+source distribution retains the same lockfile but only includes the crates
+needed by the binding. When rebuilding that distribution, use the default
+pip build so Cargo can prune unused entries. A local build outside Git
+reports `UNKNOWN` for the commit unless the distribution embeds its revision.
 
 ## Verifying LICENSE and NOTICE
 
@@ -112,11 +127,20 @@ For any user-facing feature included in a release, we aim to ensure it is functi
 **Per-component verification:**
 
 - **Rust crates:** You can depend on the RC via its git tag (e.g. in your `Cargo.toml`: `paimon = { git = "https://github.com/apache/paimon-rust", tag = "v${RELEASE_VERSION}-rc${RC_NUM}" }`) and build your own test project to verify. Alternatively, build from the source release; see [Getting Started](https://paimon.apache.org/docs/rust/getting-started/) for usage examples.
-- **Python binding:** The RC is published to **TestPyPI**; install the client from TestPyPI and write your own test cases to verify:
+- **PyPaimon**. In a clean Python 3.10+ environment, download the exact wheel
+  from TestPyPI, install its dependencies from PyPI, and verify both imports
+  and the CLI. Check a representative table read and write.
 
     ```bash
-    pip install -i https://test.pypi.org/simple/ pypaimon-rust==${RELEASE_VERSION}rc${RC_NUM}
+    python -m pip download --no-deps --only-binary=:all: -d wheels \
+        -i https://test.pypi.org/simple/ "pypaimon==${RELEASE_VERSION}rc${RC_NUM}"
+    python -m pip install wheels/pypaimon-*.whl
+    python -c 'import pypaimon, pypaimon_rust; from pypaimon.build_info import full_version; print(full_version())'
+    paimon --help
     ```
+
+    Confirm the version and commit match the candidate. On Python 3.6–3.9,
+    check the pure Python wheel separately with `import pypaimon`.
 
 - **Go binding:** The RC is published as a Go module tag `bindings/go/v${RELEASE_VERSION}-rc${RC_NUM}`; see [Go Binding](https://paimon.apache.org/docs/rust/go-binding/) for usage. Add it to your Go project and write test cases to verify:
 

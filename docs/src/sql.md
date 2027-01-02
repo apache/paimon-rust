@@ -3208,7 +3208,7 @@ When you use `pypaimon_rust.datafusion.SQLContext`, the Python binding registers
 Media helpers require the optional Python media dependencies:
 
 ```shell
-pip install "pypaimon-rust[video]"
+pip install "pypaimon[video]"
 ```
 
 | Function | Return Type | Description |

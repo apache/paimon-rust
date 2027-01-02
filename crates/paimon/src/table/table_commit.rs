@@ -18,7 +18,7 @@
 //! Table commit logic for Paimon write operations.
 //!
 //! Reference: [org.apache.paimon.operation.FileStoreCommitImpl](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/operation/FileStoreCommitImpl.java)
-//! and [pypaimon table_commit.py / file_store_commit.py](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/)
+//! and [pypaimon table_commit.py / file_store_commit.py](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/python/write/)
 
 use crate::io::FileIO;
 use crate::spec::stats::BinaryTableStats;

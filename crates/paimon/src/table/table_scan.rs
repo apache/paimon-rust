@@ -2093,7 +2093,7 @@ impl<'a> TableScan<'a> {
 
 /// Paimon table scan: resolves snapshots, reads manifests, and builds data splits.
 ///
-/// Reference: [pypaimon.read.table_scan.TableScan](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/read/table_scan.py)
+/// Reference: [pypaimon PythonTableScan](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/python/read/table_scan.py)
 #[derive(Debug, Clone)]
 enum ScanSplitMode {
     RowPosition(RowPositionSelection),

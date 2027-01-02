@@ -29,10 +29,12 @@ The Python integration is a binding built on top of Apache Paimon Rust, allowing
 ## Installation
 
 ```bash
-pip install pypaimon-rust pyarrow
+pip install "pypaimon>=2.2"
 ```
 
-The pre-built native library is embedded in the package and automatically loaded at runtime — no manual build step is needed. [PyArrow](https://arrow.apache.org/docs/python/) is a required peer dependency and must be installed separately.
+The PyPaimon wheel includes the native library and declares PyArrow as a dependency.
+If you previously installed `pypaimon-rust`, uninstall it before upgrading
+to avoid two distributions owning the same files.
 
 Import native APIs such as `PaimonCatalog`, `Table`, and `Split` from
 `pypaimon_rust`. Use `pypaimon_rust.datafusion` for `SQLContext`, `SQLOptions`,

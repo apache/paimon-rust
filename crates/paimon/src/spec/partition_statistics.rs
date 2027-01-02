@@ -21,7 +21,7 @@ use std::collections::HashMap;
 /// Partition-level statistics for snapshot commits.
 ///
 /// Reference: [org.apache.paimon.partition.PartitionStatistics](https://github.com/apache/paimon)
-/// and [pypaimon snapshot_commit.py PartitionStatistics](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/snapshot/snapshot_commit.py)
+/// and [pypaimon PartitionStatistics](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/catalog/metadata.py)
 ///
 /// The same shape reports what a partition holds when a Format Table's partitions are measured.
 /// There a negative field is unknown rather than a decrement, which is why

@@ -17,8 +17,8 @@
 
 //! TableWrite for writing Arrow data to Paimon tables.
 //!
-//! Reference: [pypaimon TableWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/table_write.py)
-//! and [pypaimon FileStoreWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/file_store_write.py)
+//! Reference: [pypaimon PythonTableWrite](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/python/write/table_write.py)
+//! and [pypaimon FileStoreWrite](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/python/write/file_store_write.py)
 
 use crate::arrow::build_target_arrow_schema;
 use crate::arrow::partition::partition_array;
@@ -157,7 +157,7 @@ impl FileWriter {
 /// Routing or write failures, including rejection of a later batch after accepting
 /// rows in the same call, discard all pending output and require a new `TableWrite`.
 ///
-/// Reference: [pypaimon BatchTableWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/table_write.py)
+/// Reference: [pypaimon PythonBatchTableWrite](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/python/write/table_write.py)
 pub struct TableWrite {
     // Keep the Format Table state off ordinary Paimon write futures' stacks.
     format_writer: Option<Box<FormatTableWriter>>,

@@ -18,7 +18,7 @@
 //! Tag metadata stored in table files.
 //!
 //! Reference: [org.apache.paimon.utils.TagManager](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/TagManager.java)
-//! and [pypaimon.tag.tag_manager.TagManager](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/tag/tag_manager.py).
+//! and [pypaimon.tag.tag_manager.TagManager](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/tag/tag_manager.py).
 
 use crate::catalog::DEFAULT_MAIN_BRANCH;
 use crate::io::FileIO;

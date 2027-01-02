@@ -24,7 +24,8 @@
 [Latest Version]: https://img.shields.io/crates/v/paimon.svg
 [crates.io]: https://crates.io/crates/paimon
 
-The Rust implementation of Apache Paimon.
+This repository contains the Rust implementation of Apache Paimon and the
+[PyPaimon SDK](paimon-python/README.md), including its [native extension](bindings/python/README.md).
 
 ## Issue Tracker
 

@@ -17,7 +17,7 @@
 
 //! WriteBuilder for table write API.
 //!
-//! Reference: [pypaimon WriteBuilder](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/write_builder.py)
+//! Reference: [pypaimon WriteBuilder](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/common/write.py)
 
 use super::format_write_builder::FormatWriteBuilder;
 use crate::resource::ResourceContext;

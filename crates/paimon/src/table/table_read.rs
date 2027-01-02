@@ -135,7 +135,7 @@ fn reject_object_splits(splits: &[DataSplit]) -> crate::Result<()> {
 
 /// Table read: reads data from splits (e.g. produced by [TableScan::plan]).
 ///
-/// Reference: [pypaimon.read.table_read.TableRead](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/read/table_read.py)
+/// Reference: [pypaimon PythonTableRead](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/python/read/table_read.py)
 #[derive(Debug, Clone)]
 pub struct TableRead<'a> {
     kind: TableReadKind<'a>,

@@ -844,7 +844,7 @@ impl Table {
 
     /// Create a write builder for write/commit.
     ///
-    /// Reference: [pypaimon FileStoreTable.new_write_builder](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/table/file_store_table.py).
+    /// Reference: [pypaimon FileStoreTable](https://github.com/apache/paimon-rust/blob/main/paimon-python/pypaimon/execution/python/file_store_table.py).
     pub fn new_write_builder(&self) -> WriteBuilder<'_> {
         WriteBuilder::new(self)
     }
