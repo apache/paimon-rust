@@ -202,10 +202,44 @@ the configured default partition name match NULL. Pass a predicate dictionary
 as the first argument for other comparisons. `with_partition_filter(None)`
 or `with_partition_filter(spec={})` clears the selector.
 
-Use `scan.with_shard(index, count, balanced=True)` to divide an append scan
-into contiguous row ranges. Configure `with_chunk_shuffle()` first to distribute
-whole shuffled chunks. Primary-key tables keep the default file or bucket
-sharding rules.
+By default, `scan.with_shard(index, count)` follows Java file or bucket
+sharding. On append tables, use `balanced=True` to divide rows into contiguous
+ranges. Set `builder.new_scan(balanced_shards=True)` to make that the default
+for a scan. Shuffled scans distribute whole chunks in either mode.
+
+Use `scan.with_row_position_slice(start, end)` for a half-open interval of append
+row positions. On data evolution tables, `scan.with_row_ranges([(10, 20)])`
+selects row IDs 10 through 20 inclusive. It also accepts Arrow int64 arrays
+and chunked arrays of individual IDs. An empty list selects no rows.
+Use `plan.stats()` to inspect counters for that plan.
+
+Use `builder.new_read(columns=[("key", ["id"])])` to name the output of a read.
+Each pair gives an alias and a path of literal field names or string map keys.
+Pairs preserve order and duplicate aliases. All read methods apply the
+projection after filtering. Ambiguous paths raise `ValueError` even for empty plans.
+Omit `columns` to keep the configured
+read type in field order, including duplicate names. An empty list selects
+no data columns.
+
+A reader accepts a plan or an iterable of splits.
+`read.to_arrow(plan)` collects a PyArrow table in split order.
+`read.to_arrow_batch_reader(plan)` streams batches in readiness order and
+can be used as a context manager. Both Arrow methods take `parallelism` and
+`blob_parallelism` as keyword-only arguments.
+`read.to_iterator(plan)` yields tuples lazily. `read.to_pandas(plan)` and
+`read.to_duckdb(plan, "items")` use the installed pandas and DuckDB packages.
+
+Integrations can import `ScanContext` and `ReadContext` from `pypaimon_rust`
+and pass them to `new_scan(context=...)` and `new_read(context=...)`.
+Both protocols describe callable objects that rebuild a scan or reader on a
+worker. The SDK restores scan selectors. The scan context converts external
+index results. The read context adapts external splits and rows and supplies
+extra methods through `reader_methods`. PyPaimon uses this to bind `to_ray`
+and `to_torch` to its readers.
+
+On a row-tracked table, `read.read_row_ids(plan, ids)` accepts integer sequences
+and Arrow integer arrays or chunked arrays. It preserves request order and
+duplicates. A missing or filtered row raises `KeyError`.
 
 For physical file groups on a row-tracked table, start with an unlimited
 `plan(all_files=True)`. Each file covers `first_row_id` through

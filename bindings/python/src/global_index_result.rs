@@ -141,7 +141,7 @@ impl PyGlobalIndexResult {
     fn from_splits(snapshot_id: Option<i64>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self::new(GlobalIndexResult::from_splits(
             snapshot_id,
-            extract_splits(splits)?,
+            extract_splits(splits, None)?,
         )))
     }
 

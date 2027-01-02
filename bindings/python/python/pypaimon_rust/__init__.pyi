@@ -26,6 +26,7 @@ from typing import (
 import pyarrow
 
 from . import data as data, datafusion as datafusion
+from .reading import ReadContext as ReadContext, ScanContext as ScanContext
 from .row_input import PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .search import SearchTaskExecutor as SearchTaskExecutor, VectorSearchSplit as VectorSearchSplit
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
@@ -318,7 +319,7 @@ class Plan:
 
 class RowIdReadIndex:
     """Narrow row-tracked splits in memory, retaining their original selection and order."""
-    def __init__(self, splits: Union[Plan, Sequence[Split]]) -> None: ...
+    def __init__(self, splits: Plan | Iterable[Split], *, _convert_split: Callable[[Any], Split] | None = None) -> None: ...
     def __contains__(self, row_id: int) -> bool: ...
     def supports_lookup(self) -> bool:
         """Whether rows can be fetched again by ID. Filters and deletions may require reading the visible IDs."""
@@ -722,16 +723,17 @@ class GlobalIndexResult:
         ...
 
 class TableScan:
+    def with_row_ranges(self, row_ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array | pyarrow.ChunkedArray) -> "TableScan": ...
     def with_global_index_result(self, result: GlobalIndexResult) -> "TableScan":
         """Reuse an index selection. Authorized scans ignore supplied index selections."""
         ...
     def with_row_position_slice(self, start: int, end: int) -> "TableScan": ...
-    def with_chunk_shuffle(self, seed: str, chunk_size: int) -> "TableScan":
-        """Deterministically shuffle fixed-live-row chunks. ``seed`` is a decimal
-        integer string so arbitrarily large seeds keep Python ``random.Random``
+    def with_chunk_shuffle(self, seed: int | str, chunk_size: int) -> "TableScan":
+        """Deterministically shuffle fixed-live-row chunks. ``seed`` accepts an integer or a decimal
+        integer string. Arbitrarily large seeds keep Python ``random.Random``
         semantics."""
         ...
-    def with_shard(self, index: int, count: int, *, balanced: bool = False) -> "TableScan":
+    def with_shard(self, index: int, count: int, *, balanced: bool | None = None) -> "TableScan":
         """Select a Java file-name or bucket shard. With balanced=True, append tables
         use contiguous row positions. Shuffled scans always distribute whole chunks."""
         ...
@@ -782,14 +784,13 @@ class RecordBatchReader:
         ...
     def project(
         self,
-        columns: List[str] | List[Tuple[str, Sequence[str]]] | Dict[str, str | Tuple[str, ...]] | None,
+        columns: list[tuple[str, list[str]]] | None,
         *, row_kind_name: Optional[str] = None,
     ) -> "RecordBatchReader":
         """Project the remaining batches in place and return this reader.
 
-        A list of column names preserves order and duplicates. A dict maps
-        output names to column names or tuples of nested ROW fields and
-        string MAP keys. Ordered (alias, path) pairs allow repeated names.
+        Ordered (alias, path) pairs allow repeated names. Path components
+        select a column, nested ROW fields and string MAP keys.
         Pass row_kind_name to keep and rename the leading row kind, including
         when columns is None.
         """
@@ -802,10 +803,20 @@ class RecordBatchReader:
         ...
 
 class TableRead:
+    @property
+    def limit(self) -> int | None: ...
+    def to_arrow(self, splits: Plan | Iterable[Split], *, parallelism: int | None = None,
+                 blob_parallelism: int | None = None) -> pyarrow.Table: ...
+    def to_arrow_batch_reader(self, splits: Plan | Iterable[Split], *, parallelism: int | None = None,
+                              blob_parallelism: int | None = None) -> pyarrow.RecordBatchReader: ...
+    def to_iterator(self, splits: Plan | Iterable[Split], *, parallelism: int = 1) -> Iterator[Any]: ...
+    def to_pandas(self, splits: Plan | Iterable[Split], parallelism: int | None = None) -> Any: ...
+    def to_duckdb(self, splits: Plan | Iterable[Split], table_name: str,
+                  connection: Any = None, parallelism: int | None = None) -> Any: ...
     def raw_files(self, split: Split) -> Optional[List[SplitFile]]:
         """Return complete files covering this projection by name, or None if table processing is required."""
         ...
-    def read_row_ids(self, plan: Plan, row_ids: pyarrow.Int64Array, *,
+    def read_row_ids(self, plan: Plan, row_ids: Sequence[int] | pyarrow.Array | pyarrow.ChunkedArray, *,
                      parallelism: Optional[int] = None, blob_parallelism: Optional[int] = None) -> RecordBatchReader:
         """Gather a selected plan in request order, including duplicates.
         The physical _ROW_ID is only returned when explicitly projected.
@@ -826,7 +837,7 @@ class TableRead:
         Set parallelism to a positive split worker count per reader.
         """
         ...
-    def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
+    def read_arrow(self, splits: Plan | Iterable[Split], *, parallelism: int | None = None,
                    ordered: bool = False, blob_parallelism: int | None = None,
                    include_row_kind: bool | None = None) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
@@ -839,7 +850,7 @@ class TableRead:
         and disable background Parquet prefetch. close() cancels pending reads.
         """
         ...
-    def read(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
+    def read(self, splits: Plan | Iterable[Split], *, parallelism: int | None = None,
              ordered: bool = False) -> List[pyarrow.RecordBatch]:
         """Collect read_arrow() batches into a list."""
         ...
@@ -914,7 +925,9 @@ class ReadBuilder:
     def for_update(self) -> "ReadBuilder":
         """Read original rows for mutations. Planning and reading require unrestricted table access."""
         ...
-    def new_scan(self) -> TableScan: ...
+    def new_scan(self, *, context: ScanContext | None = None, balanced_shards: bool = False) -> TableScan:
+        """Default to file or bucket sharding unless balanced append shards are requested."""
+        ...
     def new_stream_scan(self) -> StreamTableScan:
         """Create a stateful stream scan retaining filters, read type and ranges.
 
@@ -940,7 +953,9 @@ class ReadBuilder:
         combined delta batch as their position space.
         """
         ...
-    def new_read(self) -> "TableRead": ...
+    def new_read(
+        self, *, context: ReadContext | None = None, columns: list[tuple[str, list[str]]] | None = None,
+    ) -> TableRead: ...
 
 # ---- #285: observability ----
 class Snapshot:
@@ -2740,7 +2755,7 @@ class FullTextRead:
 
 class ShardTableUpdator:
     def with_pyarrow_reader(
-        self, projection: Optional[List[str] | List[Tuple[str, Sequence[str]]] | Dict[str, str | Tuple[str, ...]]] = None,
+        self, projection: list[tuple[str, list[str]]] | None = None,
     ) -> ShardTableUpdator:
         """Return a PyArrow reader from arrow_reader(), optionally applying a final output projection."""
         ...

@@ -126,7 +126,7 @@ def test_project_empty_stream_uses_input_fields(ctx, stream_sql):
     reader = stream_sql("SELECT nested FROM items LIMIT 0")
     source = reader.schema.field("nested").type.field("value")
     assert not source.nullable
-    reader.project({"x": ("nested", "value")})
+    reader.project([("x", ["nested", "value"])])
     assert reader.schema.field("x").equals(source.with_name("x").with_nullable(True), check_metadata=True)
     assert sum(batch.num_rows for batch in reader) == 0
 

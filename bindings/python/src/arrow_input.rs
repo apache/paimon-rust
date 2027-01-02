@@ -82,8 +82,8 @@ fn integer_row_ids(ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>> {
     Ok(vec![Int64Array::from(values)])
 }
 
-/// Import integer Arrow chunks independently for routing and deletion.
-/// Only deletion accepts plain sequences when PyArrow is unavailable.
+/// Import integer Arrow chunks independently. Reads and deletes also accept
+/// plain integer sequences.
 pub(crate) fn row_id_chunks(
     row_ids: &Bound<'_, PyAny>,
     input: RowIdInput,
@@ -92,7 +92,7 @@ pub(crate) fn row_id_chunks(
     let py = row_ids.py();
     let pa = match py.import("pyarrow") {
         Ok(pa) => pa,
-        // Plain sequence deletes do not require the optional PyArrow package.
+        // Plain sequences do not require the optional PyArrow package.
         // Preserve errors from a broken installation or its dependencies.
         Err(error)
             if allow_sequence

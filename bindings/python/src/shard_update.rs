@@ -26,12 +26,12 @@ use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
 
 use crate::error::to_py_err;
-use crate::output_projection::projection_columns;
+use crate::output_projection::{validate_columns, OutputColumns};
 use crate::read::PyRecordBatchReader;
 
 enum Output {
     Native,
-    PyArrow(Option<Vec<(String, Vec<String>)>>),
+    PyArrow(Option<OutputColumns>),
 }
 use crate::write::{MessageOrigin, PyCommitMessage};
 
@@ -58,9 +58,10 @@ impl PyShardTableUpdator {
     #[pyo3(signature = (projection=None))]
     fn with_pyarrow_reader<'py>(
         mut slf: PyRefMut<'py, Self>,
-        projection: Option<&Bound<'_, PyAny>>,
+        projection: Option<OutputColumns>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.output = Output::PyArrow(projection.map(projection_columns).transpose()?);
+        validate_columns(&projection)?;
+        slf.output = Output::PyArrow(projection);
         Ok(slf)
     }
 
@@ -68,12 +69,10 @@ impl PyShardTableUpdator {
         let stream =
             paimon::table::internal::shard_arrow_reader(&mut self.inner).map_err(to_py_err)?;
         let mut reader = PyRecordBatchReader::from_stream(stream);
-        let Output::PyArrow(projection) = &mut self.output else {
+        let Output::PyArrow(projection) = &self.output else {
             return Ok(Py::new(py, reader)?.into_any());
         };
-        if let Some(columns) = projection.take() {
-            reader.project_columns(columns)?;
-        }
+        reader.apply_projection(projection.as_ref(), None)?;
         py.import("pyarrow")?
             .getattr("RecordBatchReader")?
             .call_method1("from_stream", (reader,))
