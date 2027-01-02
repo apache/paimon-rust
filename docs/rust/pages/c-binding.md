@@ -1,3 +1,8 @@
+---
+title: "C Integration"
+description: "Use the Paimon C API and exchange Arrow data with Rust."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file
@@ -434,12 +439,13 @@ are not charged to the reader context.
 workers can process disjoint contiguous ranges of the same plan. The requested
 range is clamped to the number of available splits.
 
-!!! note "Arrow ownership"
-    After importing a returned batch with the Arrow C Data Interface, call
-    `paimon_arrow_batch_free` to release the heap-allocated `ArrowArray` and
-    `ArrowSchema` container structs. When writing, the ownership direction is
-    reversed: `paimon_table_write_write_arrow_batch` consumes the exported
-    Arrow structures, so the caller must not release them again.
+:::note Arrow ownership
+After importing a returned batch with the Arrow C Data Interface, call
+`paimon_arrow_batch_free` to release the heap-allocated `ArrowArray` and
+`ArrowSchema` container structs. When writing, the ownership direction is
+reversed: `paimon_table_write_write_arrow_batch` consumes the exported
+Arrow structures, so the caller must not release them again.
+:::
 
 ### Host Memory Pool
 
@@ -722,12 +728,13 @@ Leaf constructors support comparisons, null checks, `IN`, string operations,
 and ranges. Combine predicates with `paimon_predicate_and`,
 `paimon_predicate_or`, and `paimon_predicate_not`.
 
-!!! warning "Predicate ownership"
-    `paimon_read_builder_with_filter`, the compound predicate functions, and
-    `paimon_vector_search_builder_with_filter` consume their predicate inputs.
-    Do not reuse or free a predicate after passing it to one of these functions.
-    A predicate that has not been consumed must be released with
-    `paimon_predicate_free`.
+:::warning Predicate ownership
+`paimon_read_builder_with_filter`, the compound predicate functions, and
+`paimon_vector_search_builder_with_filter` consume their predicate inputs.
+Do not reuse or free a predicate after passing it to one of these functions.
+A predicate that has not been consumed must be released with
+`paimon_predicate_free`.
+:::
 
 ## Primary-key Diff reads
 
@@ -1408,13 +1415,14 @@ The input Arrow schema must match the table schema exactly, including field
 count, order, names, and types. A non-nullable table field must not contain null
 values.
 
-!!! warning "Write builder consistency"
-    Local writers and committers must share the table, commit identity and
-    overwrite mode. Use the same builder or set the same explicit identity on
-    separate builders. Imported messages use the target committer's context as
-    described above. Commit messages must be freed with
-    `paimon_commit_messages_free` even after a successful commit. The caller
-    retains message ownership and may retry a failed commit.
+:::warning Write builder consistency
+Local writers and committers must share the table, commit identity and
+overwrite mode. Use the same builder or set the same explicit identity on
+separate builders. Imported messages use the target committer's context as
+described above. Commit messages must be freed with
+`paimon_commit_messages_free` even after a successful commit. The caller
+retains message ownership and may retry a failed commit.
+:::
 
 ## Error Handling and Resource Ownership
 

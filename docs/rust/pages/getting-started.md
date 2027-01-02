@@ -1,3 +1,8 @@
+---
+title: "Getting Started"
+description: "Install the Rust crate, configure storage, and read and write Paimon tables."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file

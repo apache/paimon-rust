@@ -15,62 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+# paimon-website still runs mkdocs build to populate /docs/rust/.
+# Keep its old routes as redirects to the versioned Docusaurus site.
 site_name: Apache Paimon Rust
-site_description: The Rust implementation of Apache Paimon
-site_url: https://apache.github.io/paimon-rust/
-repo_url: https://github.com/apache/paimon-rust
-repo_name: apache/paimon-rust
-
-docs_dir: src
-
+docs_dir: rust/pages
+plugins: []
 theme:
-  name: material
-  palette:
-    - scheme: default
-      primary: indigo
-      accent: indigo
-      toggle:
-        icon: material/brightness-7
-        name: Switch to dark mode
-    - scheme: slate
-      primary: indigo
-      accent: indigo
-      toggle:
-        icon: material/brightness-4
-        name: Switch to light mode
-  features:
-    - navigation.sections
-    - navigation.expand
-    - navigation.top
-    - search.suggest
-    - content.code.copy
-
-nav:
-  - Home: index.md
-  - Getting Started: getting-started.md
-  - Batch Incremental Reading: incremental-reading.md
-  - Streaming Reading: streaming-reading.md
-  - Table Compaction: compaction.md
-  - SQL Integration: sql.md
-  - Performance: benchmark.md
-  - C Integration: c-binding.md
-  - Go Integration: go-binding.md
-  - Python Integration: python-binding.md
-  - Architecture: architecture.md
-  - Contributing: contributing.md
-  - Releases:
-    - Releases: releases.md
-    - Creating a Release: release/creating-a-release.md
-    - Verifying a Release Candidate: release/verifying-a-release-candidate.md
-
-markdown_extensions:
-  - admonition
-  - pymdownx.details
-  - pymdownx.superfences
-  - pymdownx.highlight:
-      anchor_linenums: true
-  - pymdownx.inlinehilite
-  - pymdownx.tabbed:
-      alternate_style: true
-  - toc:
-      permalink: true
+  name: null
+  custom_dir: legacy

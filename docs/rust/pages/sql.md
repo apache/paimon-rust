@@ -1,3 +1,8 @@
+---
+title: "SQL Integration"
+description: "Query and manage Paimon tables with DataFusion SQL."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file
@@ -4229,7 +4234,7 @@ CREATE TEMPORARY VIEW paimon.my_db.active_users AS SELECT * FROM paimon.my_db.us
 
 ### Deregister
 
-Use `deregister_temp_table` to remove a temporary table or view programmatically, or use the `DROP TEMPORARY TABLE` / `DROP TEMPORARY VIEW` SQL statements (see the [DDL section](#drop-temporary-table-drop-temporary-view)):
+Use `deregister_temp_table` to remove a temporary table or view programmatically, or use the `DROP TEMPORARY TABLE` / `DROP TEMPORARY VIEW` SQL statements (see the [DDL section](#drop-temporary-table--drop-temporary-view)):
 
 ```rust
 ctx.deregister_temp_table("paimon.my_db.users")?;

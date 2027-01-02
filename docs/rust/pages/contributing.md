@@ -1,3 +1,8 @@
+---
+title: "Contributing"
+description: "Set up a development environment and run the Paimon Rust tests."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file

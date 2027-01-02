@@ -27,7 +27,9 @@ header:
       - ".gitattributes"
       - ".github/PULL_REQUEST_TEMPLATE.md"
       - "docs/pypaimon/**"
+      - "docs/rust/**"
       - "docs/static/img/**"
+      - "docs/package.json"
       - "paimon-python/pypaimon/tests/resources/btree/expected.json"
       - "paimon-python/pypaimon/tests/resources/calendar_extract_java.jsonl"
       - "crates/paimon/tests/**/*.json"
@@ -47,8 +49,10 @@ header:
   - license: *apache
     paths:
       - "docs/pypaimon/**"
+      - "docs/rust/**"
       - "docs/static/img/**"
     paths-ignore:
       - "docs/pypaimon/sidebar.json"
+      - "docs/rust/sidebar.json"
     license-location-threshold: 256
     comment: on-failure

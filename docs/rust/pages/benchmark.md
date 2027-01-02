@@ -1,3 +1,8 @@
+---
+title: "Paimon Rust at Native Speed"
+description: "Review the TPC-DS SF100 read benchmark, methodology, and results for Paimon Rust."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements. See the NOTICE file
@@ -21,10 +26,10 @@ under the License.
 
 ## TPC-DS SF100 read performance with DataFusion
 
-!!! warning "Benchmark disclosure"
-
-    This is a TPC-DS-derived non-TPC benchmark. It is not an official TPC
-    result and must not be compared with official TPC results.
+:::warning Benchmark disclosure
+This is a TPC-DS-derived non-TPC benchmark. It is not an official TPC
+result and must not be compared with official TPC results.
+:::
 
 This experiment compares Paimon Rust with DataFusion's native Parquet reader
 using the same DataFusion 54 SQL, planner, execution operators, query files,

@@ -1,3 +1,8 @@
+---
+title: "Python Integration"
+description: "Use the native pypaimon_rust APIs for tables, SQL, and Python UDFs."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file
@@ -477,11 +482,13 @@ ctx.register_catalog("paimon", {"warehouse": "/path/to/warehouse"})
 ctx.sql("INSERT INTO paimon.default.my_table VALUES (1, 'alice'), (2, 'bob')")
 ```
 
-!!! warning "Schema Validation"
-    The input batch schema is strictly validated against the table schema: field count, order, names, and types must match exactly. A `ValueError` is raised on mismatch.
+:::warning Schema Validation
+The input batch schema is strictly validated against the table schema: field count, order, names, and types must match exactly. A `ValueError` is raised on mismatch.
+:::
 
-!!! note "Write Builder Consistency"
-    The writer and committer must come from the same `BatchWriteBuilder` — they share a `commit_user` for duplicate-commit detection. Passing messages from one builder's writer to another builder's committer will raise a `ValueError`.
+:::note Write Builder Consistency
+The writer and committer must come from the same `BatchWriteBuilder` — they share a `commit_user` for duplicate-commit detection. Passing messages from one builder's writer to another builder's committer will raise a `ValueError`.
+:::
 
 Data Evolution updates to existing row IDs retain their original field IDs across
 compatible schema changes, including renames and type widening. Each snapshot
@@ -531,8 +538,9 @@ rb = table.new_read_builder()
 rb.with_limit(100)
 ```
 
-!!! warning
-    `with_limit` is a scan-planning hint, not an exact row cap. When all rows fall within a single split, the entire split is returned regardless of the limit value. Callers should apply application-level limiting if an exact upper bound is required.
+:::warning
+`with_limit` is a scan-planning hint, not an exact row cap. When all rows fall within a single split, the entire split is returned regardless of the limit value. Callers should apply application-level limiting if an exact upper bound is required.
+:::
 
 ## Row Ranges
 
@@ -543,8 +551,9 @@ rb = table.new_read_builder()
 rb.with_row_ranges([(0, 99), (200, 299)])
 ```
 
-!!! warning
-    An empty list selects **zero** rows, not all rows. Format tables are not supported and raise `NotImplementedError`.
+:::warning
+An empty list selects **zero** rows, not all rows. Format tables are not supported and raise `NotImplementedError`.
+:::
 
 ## Case Sensitivity
 
@@ -555,8 +564,9 @@ rb = table.new_read_builder()
 rb.with_case_sensitive(False)
 ```
 
-!!! note
-    `with_case_sensitive` must be called **before** `with_filter` to affect predicate construction. The predicate is built using the case-sensitivity setting at the time `with_filter` is invoked; changing it afterward has no effect on an already-constructed predicate.
+:::note
+`with_case_sensitive` must be called **before** `with_filter` to affect predicate construction. The predicate is built using the case-sensitivity setting at the time `with_filter` is invoked; changing it afterward has no effect on an already-constructed predicate.
+:::
 
 ## Filter Push-Down
 
@@ -565,8 +575,9 @@ Filter push-down prunes data at two levels:
 1. **Scan planning** — skips partitions, buckets, and data files based on file-level statistics (min/max).
 2. **Read-side** — applies exact residual filtering, ensuring only rows that match the predicate are returned.
 
-!!! note
-    Filter push-down at the scan-planning level is **best-effort**: it may conservatively include files that do not contain matching rows. The read-side applies exact residual filtering and will not return rows that fail the predicate.
+:::note
+Filter push-down at the scan-planning level is **best-effort**: it may conservatively include files that do not contain matching rows. The read-side applies exact residual filtering and will not return rows that fail the predicate.
+:::
 
 ### Predicate Format
 
@@ -700,9 +711,10 @@ rb = table.new_read_builder({"scan.tag-name": "release-1.0"})
 rb = table.new_read_builder({"scan.watermark": "1700000000000"})
 ```
 
-!!! warning
-    Only one time-travel selector may be set. Providing multiple selectors will raise a `ValueError`.
-    A selector that resolves to no snapshot raises a `ValueError` from `new_scan()` and `new_incremental_scan()`.
+:::warning
+Only one time-travel selector may be set. Providing multiple selectors will raise a `ValueError`.
+A selector that resolves to no snapshot raises a `ValueError` from `new_scan()` and `new_incremental_scan()`.
+:::
 
 `scan.timestamp` selects the latest snapshot committed at or before the given
 local time. It accepts `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS[.fraction]`, or

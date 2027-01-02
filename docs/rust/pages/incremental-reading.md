@@ -1,3 +1,8 @@
+---
+title: "Batch Incremental Reading"
+description: "Read a range of snapshots or compare snapshots in a batch job."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file

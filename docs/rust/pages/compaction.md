@@ -1,3 +1,8 @@
+---
+title: "Table Compaction"
+description: "Compact append and primary key tables and maintain indexes with Paimon Rust."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file

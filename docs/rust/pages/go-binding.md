@@ -1,3 +1,8 @@
+---
+title: "Go Integration"
+description: "Read and write Paimon tables from Go using the Rust library."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file
@@ -30,10 +35,10 @@ after the call returns.
 - CGO enabled with a C toolchain
 - Supported platforms: Linux (amd64, arm64), macOS (amd64, arm64)
 
-!!! warning "0.4.0 prebuilt Linux amd64 binaries"
-
-    Require glibc 2.38 or later, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`),
-    and `libffi.so.8`. Older environments may fail to load the module.
+:::warning 0.4.0 prebuilt Linux amd64 binaries
+Require glibc 2.38 or later, OpenSSL 3 (`libssl.so.3`, `libcrypto.so.3`),
+and `libffi.so.8`. Older environments may fail to load the module.
+:::
 
 ## Installation
 
@@ -755,8 +760,9 @@ combined, err = predicate.Or(combined, p3)
 negated, err := predicate.Not(combined)
 ```
 
-!!! note "Predicate Ownership"
-    Predicates follow a **move** ownership model. After passing a predicate to `WithFilter`, `And`, `Or`, or `Not`, the predicate is consumed and must NOT be closed or reused by the caller.
+:::note Predicate Ownership
+Predicates follow a **move** ownership model. After passing a predicate to `WithFilter`, `And`, `Or`, or `Not`, the predicate is consumed and must NOT be closed or reused by the caller.
+:::
 
 ### Supported Datum Types
 

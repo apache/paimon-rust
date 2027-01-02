@@ -1,3 +1,8 @@
+---
+title: "Creating a Release"
+description: "Prepare a Paimon Rust release candidate, run a vote, and publish an approved release."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file
@@ -132,8 +137,9 @@ Before your first release, complete the following setup.
     svn ci -m "Add <YOUR_NAME>'s public key"
     ```
 
-    !!! note
-        Never remove existing keys from the KEYS file — users may need them to verify older releases.
+    :::note
+    Never remove existing keys from the KEYS file — users may need them to verify older releases.
+    :::
 
 6. Configure Git to sign tags with your key:
 

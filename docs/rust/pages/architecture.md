@@ -1,3 +1,8 @@
+---
+title: "Architecture"
+description: "Learn how the Paimon Rust workspace organizes table operations, storage, and DataFusion."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file

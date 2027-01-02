@@ -35,7 +35,7 @@ extensions remain available.
 Additional adapters cover binary length and slicing. The separate `split_index`
 extension follows Flink's zero-based contract.
 
-The [SQL guide](../../../docs/src/sql.md#spark-compatible-functions) describes
+The [SQL guide](../../../docs/rust/pages/sql.md#spark-compatible-functions) describes
 the supported subset and migration differences, including legacy `size(NULL)`
 behavior, ANSI remainder handling and date-difference result types. This package
 does not provide every Spark SQL syntax or cast mode.
@@ -46,7 +46,7 @@ does not provide every Spark SQL syntax or cast mode.
 JSON/NDJSON, TEXT and binary files by default. It reuses the session's Catalog
 and table FileIO routes like blob reads, then configured DataFusion object stores
 or default Paimon FileIO. Storage/process permissions apply. See the
-[SQL guide](../../../docs/src/sql.md#reading-files-with-read_files) for the
+[SQL guide](../../../docs/rust/pages/sql.md#reading-files-with-read_files) for the
 Databricks-compatible subset, named options and metadata differences.
 
 ## External engine snapshots
@@ -167,6 +167,6 @@ let function = ctx.sql("SELECT plus_one(score) FROM scores").await?;
 `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS query`. Use a Spark-compatible
 query over persistent Paimon append tables, including Data Evolution tables. Then run
 `REFRESH MATERIALIZED VIEW name` in Spark against the same Paimon catalog and
-warehouse to populate the table. See the [SQL guide](../../../docs/src/sql.md#create-materialized-view).
+warehouse to populate the table. See the [SQL guide](../../../docs/rust/pages/sql.md#create-materialized-view).
 
 See the [documentation](https://paimon.apache.org/docs/rust/sql/) for getting started guide and more details.

@@ -1,3 +1,8 @@
+---
+title: "Apache Paimon Rust"
+description: "Explore Apache Paimon Rust, its storage backends, catalogs, and DataFusion integration."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file

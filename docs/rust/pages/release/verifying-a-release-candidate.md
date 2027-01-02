@@ -1,3 +1,8 @@
+---
+title: "Verifying a Release Candidate"
+description: "Verify the signatures, sources, and builds of a Paimon Rust release candidate."
+---
+
 <!--
 Licensed to the Apache Software Foundation (ASF) under one
 or more contributor license agreements.  See the NOTICE file
@@ -126,7 +131,7 @@ For any user-facing feature included in a release, we aim to ensure it is functi
 
 **Per-component verification:**
 
-- **Rust crates:** You can depend on the RC via its git tag (e.g. in your `Cargo.toml`: `paimon = { git = "https://github.com/apache/paimon-rust", tag = "v${RELEASE_VERSION}-rc${RC_NUM}" }`) and build your own test project to verify. Alternatively, build from the source release; see [Getting Started](https://paimon.apache.org/docs/rust/getting-started/) for usage examples.
+- **Rust crates:** You can depend on the RC via its git tag (e.g. in your `Cargo.toml`: `paimon = { git = "https://github.com/apache/paimon-rust", tag = "v${RELEASE_VERSION}-rc${RC_NUM}" }`) and build your own test project to verify. Alternatively, build from the source release; see [Getting Started](../getting-started.md) for usage examples.
 - **PyPaimon**. In a clean Python 3.10+ environment, download the exact wheel
   from TestPyPI, install its dependencies from PyPI, and verify both imports
   and the CLI. Check a representative table read and write.
@@ -142,7 +147,7 @@ For any user-facing feature included in a release, we aim to ensure it is functi
     Confirm the version and commit match the candidate. On Python 3.6–3.9,
     check the pure Python wheel separately with `import pypaimon`.
 
-- **Go binding:** The RC is published as a Go module tag `bindings/go/v${RELEASE_VERSION}-rc${RC_NUM}`; see [Go Binding](https://paimon.apache.org/docs/rust/go-binding/) for usage. Add it to your Go project and write test cases to verify:
+- **Go binding:** The RC is published as a Go module tag `bindings/go/v${RELEASE_VERSION}-rc${RC_NUM}`; see [Go Binding](../go-binding.md) for usage. Add it to your Go project and write test cases to verify:
 
     ```bash
     go get github.com/apache/paimon-rust/bindings/go@v${RELEASE_VERSION}-rc${RC_NUM}
