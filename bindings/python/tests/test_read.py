@@ -386,7 +386,10 @@ def test_scan_and_reader_convenience_methods(tmp_path):
     assert plan.stats().final_splits == len(plan)
     assert read.to_arrow(plan, parallelism=2).to_pydict() == {"id": [2, 3]}
     assert list(read.to_iterator(plan.splits())) == [(2,), (3,)]
-    with read.to_arrow_batch_reader(plan.splits()) as batches:
+    for method in (read.to_arrow, read.to_arrow_batch_reader):
+        with pytest.raises(TypeError):
+            method(plan, 2)
+    with read.to_arrow_batch_reader(plan.splits(), parallelism=2, blob_parallelism=1) as batches:
         assert batches.read_all().equals(read.to_arrow(plan))
         assert batches.schema.equals(read.to_arrow([]).schema, check_metadata=True)
     with pytest.raises(ValueError, match="blob_parallelism"):
@@ -417,6 +420,21 @@ def test_reader_projection_is_consistent_across_entry_points(tmp_path, kind):
         assert read.read_arrow(source, include_row_kind=False).schema.names == ["key", "copy"]
 
 
+def test_integration_methods_belong_to_their_reader(tmp_path):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder()
+    standalone = builder.new_read()
+
+    class Adapter:
+        reader_methods = {"get_reader": lambda reader: reader}
+
+    reader = builder.new_read(context=Adapter())
+    assert reader.get_reader() is reader
+    assert "get_reader" in dir(reader)
+    assert not hasattr(standalone, "get_reader")
+    assert "get_reader" not in dir(standalone)
+    assert not hasattr(type(reader), "get_reader")
+
+
 def test_only_foreign_splits_call_the_adapter(tmp_path):
     builder = _make_table_with_data(str(tmp_path)).new_read_builder()
     plan = builder.new_scan().plan()
@@ -442,6 +460,9 @@ def test_only_foreign_splits_call_the_adapter(tmp_path):
     mixed = iter([splits[0], foreign, *splits[1:]])
     assert reader.to_arrow(mixed).equals(standalone.to_arrow([splits[0], *splits]))
     assert calls == [foreign]
+    calls.clear()
+    RowIdReadIndex(iter([splits[0], foreign]), _convert_split=Adapter().read_split)
+    assert calls == [foreign]
 
 
 def test_arrow_collection_propagates_missing_file_error(tmp_path):
@@ -451,6 +472,26 @@ def test_arrow_collection_propagates_missing_file_error(tmp_path):
     # An exception raised during stream polling must stay a Python error.
     with pytest.raises((OSError, RuntimeError, ValueError), match="parquet"):
         builder.new_read().to_arrow(plan)
+
+
+class _ScanFactory:
+    def __init__(self, warehouse):
+        self.warehouse = warehouse
+
+    def __call__(self):
+        table = PaimonCatalog({"warehouse": self.warehouse}).get_table("rdb.t")
+        return table.new_read_builder().new_scan(context=self, balanced_shards=True)
+
+
+def test_worker_factory_needs_no_selector_arguments(tmp_path):
+    warehouse = str(tmp_path)
+    read = _make_table_with_data(warehouse).new_read_builder().new_read()
+    factory = _ScanFactory(warehouse)
+    for scan in (factory().with_shard(1, 2),
+                 factory().with_row_position_slice(0, 1),
+                 factory().with_chunk_shuffle(42, 1).with_shard(0, 2)):
+        restored = pickle.loads(pickle.dumps(scan))
+        assert read.to_arrow(restored.plan()).equals(read.to_arrow(scan.plan()))
 
 
 def test_balanced_shards_and_python_integer_shuffle(tmp_path):

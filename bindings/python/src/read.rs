@@ -91,10 +91,10 @@ fn find_time_travel_selector(opts: &HashMap<String, String>) -> Option<(&str, &s
 /// non-native elements need the Python table's selector/transport adapter.
 pub(crate) fn extract_splits(
     splits: &Bound<'_, PyAny>,
-    context: Option<&Bound<'_, PyAny>>,
+    convert_split: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Vec<DataSplit>> {
     let items;
-    let splits = if context.is_some() && splits.hasattr("splits")? {
+    let splits = if convert_split.is_some() && splits.hasattr("splits")? {
         items = splits.call_method0("splits")?;
         &items
     } else {
@@ -107,10 +107,10 @@ pub(crate) fn extract_splits(
         let split = match item.cast::<PySplit>() {
             Ok(split) => split,
             Err(error) => {
-                let Some(context) = context else {
+                let Some(convert_split) = convert_split else {
                     return Err(error.into());
                 };
-                converted = context.call_method1("read_split", (item,))?;
+                converted = convert_split.call1((item,))?;
                 converted.cast::<PySplit>()?
             }
         };
@@ -688,6 +688,15 @@ pub struct PyTableScan {
 // (index, count, balanced) as requested by the caller and restored on workers.
 type PyShard = (usize, usize, bool);
 
+// Worker state is private to the SDK. The context rebuilds the table-bound scan.
+type ScanState<'py> = (
+    Option<Vec<(i64, i64)>>,
+    Option<PyRef<'py, PyGlobalIndexResult>>,
+    Option<(String, u64)>,
+    Option<PyShard>,
+    Option<(u64, u64)>,
+);
+
 #[derive(Clone)]
 struct PyChunkShuffle {
     seed: String,
@@ -1236,6 +1245,7 @@ impl PyTableScan {
             .map(PyGlobalIndexResult::new);
         Ok((
             context.bind(py),
+            pyo3::types::PyTuple::empty(py),
             (
                 self.row_ranges
                     .as_ref()
@@ -1248,6 +1258,21 @@ impl PyTableScan {
         )
             .into_pyobject(py)?
             .into_any())
+    }
+
+    fn __setstate__(&mut self, state: ScanState<'_>) -> PyResult<()> {
+        let (ranges, result, shuffle, shard, slice) = state;
+        // The builder also accepts internal point lookups on row-tracked append tables.
+        let ranges = ranges.map(read_row_ranges).transpose()?;
+        let result = result
+            .map(|r| r.current(None).map(|v| v.into_owned()))
+            .transpose()?;
+        self.row_ranges = ranges;
+        self.global_index_result = result;
+        self.chunk_shuffle = shuffle.map(|(seed, chunk_size)| PyChunkShuffle { seed, chunk_size });
+        self.shard = shard;
+        self.row_position_slice = slice;
+        Ok(())
     }
 
     /// Plan a read. With all_files=True, include level-zero files, pending buckets
@@ -1500,7 +1525,12 @@ impl PyTableRead {
             plan = value.try_borrow()?;
             plan.inner.splits()
         } else {
-            owned = extract_splits(splits, self.context.as_ref().map(|ctx| ctx.bind(py)))?;
+            let convert = self
+                .context
+                .as_ref()
+                .map(|context| context.bind(py).getattr("read_split"))
+                .transpose()?;
+            owned = extract_splits(splits, convert.as_ref())?;
             owned.as_slice()
         };
         let stream = self.read_splits(
@@ -1735,13 +1765,13 @@ impl PyTableRead {
     }
 
     /// Stream batches in readiness order, without collecting the plan.
-    #[pyo3(signature = (splits, blob_parallelism=None, parallelism=None))]
+    #[pyo3(signature = (splits, *, parallelism=None, blob_parallelism=None))]
     fn to_arrow_batch_reader<'py>(
         &self,
         py: Python<'py>,
         splits: &Bound<'py, PyAny>,
-        blob_parallelism: Option<isize>,
         parallelism: Option<isize>,
+        blob_parallelism: Option<isize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let reader = self.batches(py, splits, parallelism, blob_parallelism, false, false)?;
         py.import("pyarrow")?
@@ -1750,7 +1780,7 @@ impl PyTableRead {
     }
 
     /// Materialize a plan or a split list in the supplied order.
-    #[pyo3(signature = (splits, parallelism=None, blob_parallelism=None))]
+    #[pyo3(signature = (splits, *, parallelism=None, blob_parallelism=None))]
     fn to_arrow<'py>(
         &self,
         py: Python<'py>,
@@ -2553,18 +2583,18 @@ pub struct PyRowIdReadIndex {
 #[pymethods]
 impl PyRowIdReadIndex {
     #[new]
-    #[pyo3(signature = (splits, *, _context=None))]
+    #[pyo3(signature = (splits, *, _convert_split=None))]
     fn new(
         py: Python<'_>,
         splits: &Bound<'_, PyAny>,
-        _context: Option<&Bound<'_, PyAny>>,
+        _convert_split: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let splits = if let Ok(plan) = splits.cast::<PyPlan>() {
             let plan = plan.try_borrow()?;
             let data = plan.inner.splits();
             py.detach(|| data.to_vec())
         } else {
-            extract_splits(splits, _context)?
+            extract_splits(splits, _convert_split)?
         };
         Ok(Self {
             inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),

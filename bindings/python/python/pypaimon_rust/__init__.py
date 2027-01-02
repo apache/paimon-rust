@@ -45,6 +45,8 @@ datafusion.UriReader = UriReader
 datafusion.UriReaderFactory = UriReaderFactory
 
 # Keep the native reader as the single public type across all conversions.
+TableRead.__getattr__ = _reading.reader_method
+TableRead.__dir__ = _reading.reader_dir
 TableRead.to_iterator = _reading.to_iterator
 TableRead.to_pandas = _reading.to_pandas
 TableRead.to_duckdb = _reading.to_duckdb

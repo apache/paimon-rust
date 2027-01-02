@@ -224,7 +224,8 @@ no data columns.
 A reader accepts a plan or an iterable of splits.
 `read.to_arrow(plan)` collects a PyArrow table in split order.
 `read.to_arrow_batch_reader(plan)` streams batches in readiness order and
-can be used as a context manager.
+can be used as a context manager. Both Arrow methods take `parallelism` and
+`blob_parallelism` as keyword-only arguments.
 `read.to_iterator(plan)` yields tuples lazily. `read.to_pandas(plan)` and
 `read.to_duckdb(plan, "items")` use the installed pandas and DuckDB packages.
 PyPaimon supplies row conversion and worker serialization through the

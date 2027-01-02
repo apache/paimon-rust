@@ -18,6 +18,18 @@
 """Python conversions for the SDK TableRead. Optional frameworks load on demand."""
 
 
+def reader_method(read, name):
+    """Bind integration methods only to the reader carrying their context."""
+    methods = getattr(read._read_options, "reader_methods", {})
+    if name not in methods:
+        raise AttributeError(name)
+    return methods[name].__get__(read)
+
+
+def reader_dir(read):
+    return [*object.__dir__(read), *getattr(read._read_options, "reader_methods", ())]
+
+
 def to_iterator(read, splits, *, parallelism=1):
     """Iterate lazily, retaining the physical row kind for row adapters."""
     context = read._read_options
@@ -46,12 +58,12 @@ def to_iterator(read, splits, *, parallelism=1):
 
 
 def to_pandas(read, splits, parallelism=None):
-    return read.to_arrow(splits, parallelism).to_pandas()
+    return read.to_arrow(splits, parallelism=parallelism).to_pandas()
 
 
 def to_duckdb(read, splits, table_name, connection=None, parallelism=None):
     if connection is None:
         import duckdb
         connection = duckdb.connect()
-    connection.register(table_name, read.to_arrow(splits, parallelism))
+    connection.register(table_name, read.to_arrow(splits, parallelism=parallelism))
     return connection
