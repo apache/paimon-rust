@@ -24,6 +24,10 @@ on:
       java-ref:
         required: true
         type: string
+      sdk-ref:
+        description: PyPaimon commit to test with the calling Java revision
+        required: true
+        type: string
   workflow_dispatch:
   pull_request:
     paths: &paths
@@ -66,11 +70,13 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: ${{ inputs.java-ref && 'apache/paimon-rust' || github.repository }}
-          ref: ${{ inputs.java-ref && 'main' || github.sha }}
+          ref: ${{ inputs.sdk-ref || github.sha }}
           persist-credentials: false
       - name: Build an ABI3 wheel for the Python matrix
         shell: bash
         run: |
+          # The container user differs from the owner of the runner's checkout.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get update
           apt-get install -y --no-install-recommends python3-venv python3-dev cmake clang pkg-config libssl-dev libclang-dev
           python3 -m venv /tmp/packaging
